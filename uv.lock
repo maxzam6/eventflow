@@ -466,6 +466,7 @@ dependencies = [
     { name = "djangorestframework" },
     { name = "psycopg", extra = ["binary"] },
     { name = "python-dotenv" },
+    { name = "redis" },
 ]
 
 [package.dev-dependencies]
@@ -484,6 +485,7 @@ requires-dist = [
     { name = "djangorestframework", specifier = ">=3.16,<3.17" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "python-dotenv", specifier = ">=1.1,<2" },
+    { name = "redis", specifier = ">=8.1,<9" },
 ]
 
 [package.metadata.requires-dev]

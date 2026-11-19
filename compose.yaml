@@ -30,6 +30,37 @@ services:
       timeout: 3s
       retries: 15
 
+  web:
+    profiles: ["edge"]
+    build:
+      context: .
+      dockerfile: infra/edge/Dockerfile
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      CELERY_BROKER_URL: redis://redis:6379/0
+      DJANGO_CACHE_URL: redis://redis:6379/1
+      WAITING_ROOM_REDIS_URL: redis://redis:6379/2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  edge:
+    profiles: ["edge"]
+    image: nginx:1.28-alpine
+    depends_on:
+      - web
+    ports:
+      - "127.0.0.1:${EVENTFLOW_EDGE_PORT:-58080}:8080"
+    volumes:
+      - ./infra/nginx/local.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./infra/nginx/limits.conf:/etc/nginx/eventflow/limits.conf:ro
+      - ./infra/nginx/routes.conf:/etc/nginx/eventflow/routes.conf:ro
+      - ./waiting_room/static/waiting-room:/srv/waiting-room:ro
+
 volumes:
   postgres_data:
   redis_data:

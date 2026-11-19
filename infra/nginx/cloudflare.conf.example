@@ -1,0 +1,20 @@
+# Install instead of local.conf. Populate the real-ip range file before nginx -t.
+include /etc/nginx/eventflow/limits.conf;
+
+upstream eventflow_django {
+    server 127.0.0.1:8000;
+    keepalive 16;
+}
+
+server {
+    listen 443 ssl;
+    server_name tickets.example.com;
+    ssl_certificate /etc/nginx/tls/origin.pem;
+    ssl_certificate_key /etc/nginx/tls/origin.key;
+
+    include /etc/nginx/cloudflare/real-ip-ranges.conf;
+    real_ip_header CF-Connecting-IP;
+    real_ip_recursive on;
+
+    include /etc/nginx/eventflow/routes.conf;
+}

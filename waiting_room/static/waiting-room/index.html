@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活动等候室 | EventFlow</title>
+  <link rel="stylesheet" href="/waiting-room/assets/waiting-room.v1.css">
+  <script defer src="/waiting-room/assets/waiting-room.v1.js"></script>
+</head>
+<body>
+  <main class="lobby">
+    <header class="masthead"><strong>EventFlow</strong><span>活动入场</span></header>
+    <section class="pass" aria-labelledby="heading">
+      <div class="stage">
+        <p class="event" id="event" hidden></p>
+        <h1 id="heading">活动等候室</h1>
+        <p id="status" role="status">正在读取活动信息。</p>
+      </div>
+      <div class="stub">
+        <div id="rank" hidden>
+          <span>当前排队位置</span>
+          <strong id="position" aria-live="polite"></strong>
+        </div>
+        <p id="expiry" hidden></p>
+        <div class="actions">
+          <button id="join" hidden>加入队列</button>
+          <button id="leave" class="secondary" hidden>离开等候室</button>
+        </div>
+      </div>
+    </section>
+    <noscript>请启用 JavaScript 以加入等候室。</noscript>
+  </main>
+</body>
+</html>

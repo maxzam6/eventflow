@@ -8,7 +8,7 @@ load_dotenv(BASE_DIR / ".env")
 
 SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]
 DEBUG = os.environ.get("DJANGO_DEBUG") == "1"
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",")
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -18,6 +18,8 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    "events",
+    "waiting_room",
 ]
 
 MIDDLEWARE = [
@@ -84,3 +86,25 @@ TIME_ZONE = "UTC"
 
 CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_TASK_IGNORE_RESULT = True
+
+WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")
+WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr:v1")
+WAITING_ROOM_ADMISSION_RATE = float(os.environ.get("WAITING_ROOM_ADMISSION_RATE", "5"))
+WAITING_ROOM_BUCKET_CAPACITY = int(os.environ.get("WAITING_ROOM_BUCKET_CAPACITY", "10"))
+WAITING_ROOM_MAX_ACTIVE_SESSIONS = int(os.environ.get("WAITING_ROOM_MAX_ACTIVE_SESSIONS", "100"))
+WAITING_ROOM_WAITING_TICKET_TTL = int(os.environ.get("WAITING_ROOM_WAITING_TICKET_TTL", "90"))
+WAITING_ROOM_ACTIVE_LEASE_TTL = int(os.environ.get("WAITING_ROOM_ACTIVE_LEASE_TTL", "600"))
+WAITING_ROOM_DISPATCH_BATCH_LIMIT = int(os.environ.get("WAITING_ROOM_DISPATCH_BATCH_LIMIT", "100"))
+WAITING_ROOM_MAX_WAITING_SESSIONS = int(os.environ.get("WAITING_ROOM_MAX_WAITING_SESSIONS", "10000"))
+WAITING_ROOM_REPLAY_TTL = int(os.environ.get("WAITING_ROOM_REPLAY_TTL", "3600"))
+WAITING_ROOM_RETRY_AFTER = int(os.environ.get("WAITING_ROOM_RETRY_AFTER", "15"))
+WAITING_ROOM_REDIS_TIMEOUT = float(os.environ.get("WAITING_ROOM_REDIS_TIMEOUT", "1"))
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {"waiting_room": {"class": "logging.StreamHandler"}},
+    "loggers": {
+        "waiting_room": {"handlers": ["waiting_room"], "level": "INFO", "propagate": False},
+    },
+}

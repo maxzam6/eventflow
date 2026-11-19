@@ -1,0 +1,48 @@
+:root {
+  color-scheme: light;
+  --navy: #17283f;
+  --slate: #455872;
+  --line: #ccd8e7;
+  --sky: #eef4fb;
+  --paper: #ffffff;
+  --gold: #f6d26f;
+  font: 16px/1.6 "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  min-height: 100svh;
+  background: var(--sky);
+  color: var(--navy);
+}
+
+.lobby { width: min(100% - 2rem, 42rem); margin: 0 auto; padding-block: 2rem 4rem; }
+.masthead { display: flex; align-items: center; justify-content: space-between; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
+.masthead strong { font: 700 1.3rem/1.2 Georgia, serif; }
+.masthead span { color: var(--slate); }
+
+.pass { margin-top: clamp(2rem, 8vw, 5rem); border-radius: 1.25rem; background: var(--paper); box-shadow: 0 .7rem 2rem #17283f12; }
+.stage, .stub { padding: clamp(1.25rem, 5vw, 2.5rem); }
+.stage { border-radius: 1.25rem 1.25rem 0 0; background: var(--navy); color: var(--paper); }
+.stage h1 { margin: 0; font-size: clamp(2rem, 7vw, 3.5rem); line-height: 1.2; }
+.stage p { margin: 1rem 0 0; color: #e0e9f6; }
+.stage .event { color: var(--gold); margin: 0 0 .75rem; overflow-wrap: anywhere; }
+
+.stub { position: relative; border-top: 2px dashed var(--line); }
+.stub::before, .stub::after { content: ""; position: absolute; top: -.6rem; width: 1.2rem; height: 1.2rem; border-radius: 50%; background: var(--sky); }
+.stub::before { left: -.6rem; }
+.stub::after { right: -.6rem; }
+#rank { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; color: var(--slate); }
+#position { color: var(--navy); font-size: clamp(2.2rem, 9vw, 4.6rem); font-variant-numeric: tabular-nums; line-height: 1; }
+#expiry { margin: 0; }
+
+.actions { display: flex; flex-wrap: wrap; gap: .65rem; }
+#rank:not([hidden]) ~ .actions, #expiry:not([hidden]) ~ .actions { margin-top: 1.25rem; }
+button { min-height: 2.75rem; border: 1px solid transparent; border-radius: .5rem; padding: .55rem 1rem; background: var(--gold); color: var(--navy); font: inherit; font-weight: 700; cursor: pointer; }
+button.secondary { background: var(--paper); border-color: var(--line); }
+button:hover { border-color: var(--navy); }
+button:focus-visible { outline: 3px solid #315d99; outline-offset: 3px; }
+button:disabled { opacity: .6; cursor: wait; }
