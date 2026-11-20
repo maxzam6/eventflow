@@ -19,7 +19,7 @@ from redis.retry import Retry
 
 logger = logging.getLogger("waiting_room")
 SCRIPT = Path(__file__).with_name("dispatch.lua").read_text(encoding="utf-8")
-TOKEN_SALT = "eventflow.waiting-room.admission.v1"
+TOKEN_SALT = "eventflow.waiting-room.admission.v2"
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{43}")
 IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._~-]{22,128}")
 
@@ -65,7 +65,8 @@ class Policy:
     capacity: int
     rate: float
     max_active: int
-    wait_ttl_ms: int
+    idle_ttl_ms: int
+    max_wait_ms: int
     lease_ttl_ms: int
     batch: int
     replay_ttl_ms: int
@@ -77,7 +78,8 @@ class Policy:
             capacity=settings.WAITING_ROOM_BUCKET_CAPACITY,
             rate=settings.WAITING_ROOM_ADMISSION_RATE,
             max_active=settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS,
-            wait_ttl_ms=settings.WAITING_ROOM_WAITING_TICKET_TTL * 1000,
+            idle_ttl_ms=settings.WAITING_ROOM_WAITING_IDLE_TTL * 1000,
+            max_wait_ms=settings.WAITING_ROOM_MAX_WAITING_DURATION * 1000,
             lease_ttl_ms=settings.WAITING_ROOM_ACTIVE_LEASE_TTL * 1000,
             batch=settings.WAITING_ROOM_DISPATCH_BATCH_LIMIT,
             replay_ttl_ms=settings.WAITING_ROOM_REPLAY_TTL * 1000,
@@ -87,7 +89,7 @@ class Policy:
             not math.isfinite(policy.rate)
             or not 0 < policy.rate
             or min(
-                policy.capacity, policy.max_active, policy.wait_ttl_ms,
+                policy.capacity, policy.max_active, policy.idle_ttl_ms, policy.max_wait_ms,
                 policy.lease_ttl_ms, policy.replay_ttl_ms, policy.max_waiting,
             ) < 1
             or not 1 <= policy.batch <= 1000
@@ -97,7 +99,7 @@ class Policy:
 
     def redis_args(self):
         return (
-            self.capacity, self.rate, self.max_active, self.wait_ttl_ms,
+            self.capacity, self.rate, self.max_active, self.idle_ttl_ms, self.max_wait_ms,
             self.lease_ttl_ms, self.batch, self.replay_ttl_ms, self.max_waiting,
         )
 
@@ -117,7 +119,7 @@ def redis_script(url, timeout):
 class WaitingRoom:
     def __init__(self, event_id):
         self.event_id = event_id
-        self.root = f"{settings.WAITING_ROOM_REDIS_PREFIX}:{{event:{event_id}}}"
+        self.root = f"{settings.WAITING_ROOM_REDIS_PREFIX}:v2:{{event:{event_id}}}"
         self.keys = [f"{self.root}:{name}" for name in ("queue", "waiting", "active", "seq", "bucket")]
         self.policy = Policy.configured()
 
@@ -157,6 +159,9 @@ class WaitingRoom:
 
     def status(self, ticket):
         return self._run("status", ticket)
+
+    def waiting_heartbeat(self, ticket):
+        return self._run("waiting_heartbeat", ticket)
 
     def heartbeat(self, token):
         claim = decode_admission(self.event_id, token)

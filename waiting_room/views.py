@@ -4,12 +4,12 @@ from datetime import UTC, datetime
 from time import perf_counter
 
 from django.conf import settings
-from django.shortcuts import get_object_or_404
+from django.http import Http404
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from events.models import Event
+from events.metadata import EventCacheUnavailable, get_event_metadata
 
 from .services import (
     IDEMPOTENCY_KEY,
@@ -47,16 +47,20 @@ class WaitingRoomView(APIView):
         return response
 
     def handle_exception(self, exc):
+        if isinstance(exc, EventCacheUnavailable):
+            return self.retry_error("EVENT_CACHE_UNAVAILABLE", 503)
         if isinstance(exc, WaitingRoomUnavailable):
             return self.retry_error("WAITING_ROOM_UNAVAILABLE", 503)
         if isinstance(exc, InvalidCredential):
             return Response({"code": "INVALID_CREDENTIAL"}, status=401)
         return super().handle_exception(exc)
 
-    def room(self, slug):
-        event = get_object_or_404(Event, slug=slug, is_published=True, waiting_room_enabled=True)
-        self.event_id = event.pk
-        return WaitingRoom(event.pk)
+    def room(self, slug, *, populate_cache=True):
+        event = get_event_metadata(slug, populate=populate_cache)
+        if not event or not event["is_published"] or not event["waiting_room_enabled"]:
+            raise Http404
+        self.event_id = event["id"]
+        return WaitingRoom(self.event_id)
 
     @staticmethod
     def ticket(request):
@@ -108,12 +112,19 @@ class JoinView(WaitingRoomView):
 class StatusView(WaitingRoomView):
     def get(self, request, slug):
         ticket = self.ticket(request)
-        room = self.room(slug)
+        room = self.room(slug, populate_cache=False)
         return self.render_state(room, room.status(ticket))
 
 
 class HeartbeatView(WaitingRoomView):
     def post(self, request, slug):
+        has_ticket = "X-Queue-Ticket" in request.headers
+        if has_ticket and "Authorization" in request.headers:
+            return Response({"code": "AMBIGUOUS_CREDENTIAL"}, status=400)
+        if has_ticket:
+            ticket = self.ticket(request)
+            room = self.room(slug)
+            return self.render_state(room, room.waiting_heartbeat(ticket))
         token = self.admission_token(request)
         room = self.room(slug)
         return self.render_state(room, room.heartbeat(token))

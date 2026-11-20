@@ -1,6 +1,6 @@
 # Waiting Room V1
 
-Phase 1 implements anonymous admission for published events with Waiting Room enabled. PostgreSQL persists only the minimal Event model. An admission lets the holder reach a future protected purchase API. It confers no ticket inventory or waitlist priority.
+Phase 1 implements anonymous admission for a single hot sale at a time. The event must be published and have Waiting Room enabled. Queue state is isolated per event. PostgreSQL persists only the minimal Event model. An admission lets the holder reach a future protected purchase API. It confers no ticket inventory or waitlist priority.
 
 ## Architecture
 
@@ -10,7 +10,8 @@ flowchart LR
     CF --> N["NGINX<br/>Per-IP leaky bucket and connection cap"]
     N --> S["Shared HTML / versioned assets"]
     N --> D["Django / DRF<br/>Join, status, heartbeat, leave"]
-    D --> PG[("PostgreSQL<br/>Event")]
+    D --> Cache[("Redis DB 1<br/>Event metadata, 5s")]
+    D -. "Cache miss" .-> PG[("PostgreSQL<br/>Event")]
     D --> R[("Redis DB 2<br/>FIFO + bucket + active leases")]
     D -.-> F["Future protected purchase API<br/>Verify token and live lease"]
     R -.-> F
@@ -40,7 +41,7 @@ Open `http://127.0.0.1:58080/waiting-room/?event=demo`. For Admin setup, run Dja
 
 ## Redis key model
 
-All keys start with `eventflow:wr:v1:{event:<event_id>}`. The prefix is configurable. Store request credentials only in headers and client storage. Do not include them in URLs or logs.
+Keys use `eventflow:wr:v2:{event:<event_id>}` by default. Set the base prefix via `WAITING_ROOM_REDIS_PREFIX`; the application appends `:v2`. Existing v1 credentials and queue positions expire from the client's perspective at rollout. v1 keys are left in Redis; review old event keys separately if reclaiming memory. Store credentials in headers and client storage, outside URLs and logs.
 
 | Suffix | Type | Data |
 | --- | --- | --- |
@@ -49,24 +50,34 @@ All keys start with `eventflow:wr:v1:{event:<event_id>}`. The prefix is configur
 | `:waiting` | Sorted Set | Session ID ordered by waiting deadline in Redis epoch milliseconds. |
 | `:active` | Sorted Set | Session ID ordered by active lease deadline in Redis epoch milliseconds. |
 | `:bucket` | Hash | Fractional token balance and last refill tick. |
-| `:session:<id>` | Hash | State, deadline, lease version and idempotency digest. |
+| `:session:<id>` | Hash | State, `expires_at` (idle or active deadline), `max_wait_until` (immutable waiting cap), lease version and idempotency digest. |
 | `:idem:<sha256>` | String | Maps one event-scoped Idempotency-Key digest to its original Queue Ticket. |
 
-Redis DB 0 hosts the Celery broker, DB 1 the Django cache and DB 2 Waiting Room. Logical databases share the same CPU, memory and I/O. Waiting Room uses redis-py directly. Production sizing should account for active state and retained idempotency records, and an eviction or data loss policy must preserve the fail-closed semantics of the lease check. Current deployment targets one Redis instance.
+Redis DB 0 hosts the Celery broker, DB 1 the Django cache and DB 2 Waiting Room. These are logical databases on one instance. They share memory, CPU, disk and failure domains. Queue, sequence, bucket and session keys are admission state. Compose enables AOF and sets `maxmemory-policy noeviction`, with no fixed `maxmemory`. At a configured Redis memory limit writes can fail; cache or queue write errors return a safe 503. Size Redis before production and monitor memory, disk and Redis errors. An OS-level out-of-memory kill can make the whole instance unavailable. [Redis memory policies](https://redis.io/docs/latest/develop/reference/eviction/)
+
+AOF uses the container data volume. It can restore state after a restart when the volume and AOF are intact. The default `appendfsync everysec` can lose recent writes on an abrupt failure. Volume loss or rollback can invalidate live leases or recover older state. The single instance provides no automatic failover. Plan backups, restore drills and an operational rule for reopening admission after data loss. [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
 
 While a session is live, its records are retained through the deadline plus the replay window. After leave or expiry cleanup, terminal state and the idempotency mapping remain for the replay window. A replay during retention returns the original ticket and current state, including terminal state. Once the retention window elapses, replay safety for that old key ends. Start a new attempt with a new key after seeing `EXPIRED` or `LEFT`.
 
 ## Atomic operation
 
-Every state transition runs in one Lua invocation. A join/status invocation does the following:
+Every state transition runs in one Lua invocation. A write path that triggers dispatch does the following:
 
 1. Reads one clock tick from Redis `TIME`. It removes at most `dispatch_batch_limit` expired waiting sessions and the same number of expired active records.
-2. Join finds an existing idempotency mapping or creates a session and assigns its `INCR` score. A full live waiting queue rejects new entries if one bounded dispatch cannot make room. Status selects the supplied session for the eventual reply.
+2. Join resolves an idempotency mapping or creates a session, assigns its `INCR` score, and sets `max_wait_until` and the initial idle deadline. A full live queue rejects new entries if one bounded dispatch cannot make room. A live waiting heartbeat renews the idle deadline before pruning and dispatch. Releasing an active lease also triggers dispatch.
 3. Refills fractional bucket tokens from the stored timestamp, clamps the balance to capacity and counts unexpired active leases. The refill never credits backwards clock movement.
 4. Examines at most `dispatch_batch_limit` FIFO heads. For each live head with a token and a free slot, removes the waiting entry, consumes one token, writes admission state and creates its active lease. A caller polling the tail can dispatch the head. It cannot spend its own token out of turn.
-5. Persists the token balance and time, then returns caller state and aggregate counters. If an expiry backlog still makes the waiting rank unreliable, it returns a retryable `503 QUEUE_CLEANUP_PENDING`; other polls continue bounded cleanup.
+5. Persists the token balance and time, then returns caller state and aggregate counters. If an expiry backlog still makes the waiting rank unreliable, it returns a retryable `503 QUEUE_CLEANUP_PENDING`; later write requests continue bounded cleanup.
 
-Heartbeat validates the signature first, then checks lease version, token deadline and the Redis live lease in the script. It extends the Redis lease and returns a newly signed token. Previously issued tokens keep their original deadline. Repeating heartbeat with a still valid older token returns the current lease without extending it again. Leave removes either the queue membership or the active lease and retains the terminal `LEFT` state for retries. The next join or poll can dispatch the next user. Explicit expiry checks and live lease counts work even before stale index entries are pruned.
+A waiting heartbeat requires a live Queue Ticket and renews `expires_at` to `min(Redis now + idle TTL, max_wait_until)`. It preserves the FIFO score and immutable maximum. An idle or absolute expiry makes that ticket terminal. A new idempotency key joins at the tail. A Queue Ticket heartbeat may return an admission granted by another request; in that case it leaves the active deadline alone.
+
+A Bearer heartbeat validates the signature, lease version, token deadline and Redis live lease. It extends the active lease and returns a new token. Replaying a still valid older token returns the current lease without extending it again. Leave retains `LEFT` for retries. An active leave releases its slot and immediately attempts to admit the next eligible user, constrained by remaining tokens and the batch limit.
+
+`GET status` reads state and rank. It performs no queue writes, pruning, dispatch or token refill. If stale entries make the rank uncertain, clients can retry after a write path performs cleanup.
+
+## Event metadata cache
+
+Django caches the Event ID, slug and publication/Waiting Room flags in Redis DB 1 for 5 seconds. After creation, update or deletion, Django invalidates affected slug keys with `transaction.on_commit`; a rename invalidates both slugs. All workers use the same cache. Event writers should use normal model saves or explicitly invalidate if using a bulk write that bypasses signals. An overlapping cache fill or an invalidation failure can leave metadata stale until its short TTL expires. A cold `GET status` may query PostgreSQL if the cache is healthy, but seeds no cache key. With an unavailable cache, requests return `503 EVENT_CACHE_UNAVAILABLE` without falling back to repeated PostgreSQL queries.
 
 ## API
 
@@ -75,19 +86,19 @@ All paths below use `/api/v1/events/{slug}/waiting-room/`. The API returns JSON.
 | Method and path | Headers | Success |
 | --- | --- | --- |
 | `POST join/` | `Idempotency-Key` | `200` with `queue_ticket` and the current state. Generate a random 22–128 character key using URL-safe ASCII, and persist it before sending. |
-| `GET status/` | `X-Queue-Ticket` | `200` with current state. |
-| `POST heartbeat/` | `Authorization: Bearer <admission_token>` | `200 ADMITTED` with a new token and expiry. |
+| `GET status/` | `X-Queue-Ticket` | `200` with current state. Read-only; no renewal, cleanup or dispatch. |
+| `POST heartbeat/` | Exactly one of `X-Queue-Ticket` or `Authorization: Bearer <admission_token>` | A Queue Ticket renews a live wait and returns the latest state. A Bearer token renews a live active lease. |
 | `POST leave/` | `X-Queue-Ticket` or `Authorization: Bearer <admission_token>` | `200 LEFT` for a live session and valid retries. An expired queue ticket returns `EXPIRED`. |
 
 `WAITING` includes one-based `position`, `retry_after` in seconds, and `expires_at` in ISO 8601 UTC. `ADMITTED` includes `admission_token` and `expires_at`. The terminal responses contain `status`. Join additionally returns the original `queue_ticket` for each retained idempotency key.
 
 | HTTP | Meaning |
 | --- | --- |
-| 400 | Missing or malformed idempotency key. |
+| 400 | Missing or malformed idempotency key, or both heartbeat credentials submitted (`AMBIGUOUS_CREDENTIAL`). |
 | 401 | Missing, malformed, wrong-event, expired or invalid admission credential. Unknown but well-formed Queue Tickets return `200 EXPIRED`. |
 | 404 | Event missing, unpublished or disabled. |
 | 429 | Live queue at capacity (`QUEUE_FULL`) or NGINX limit (generic edge response). |
-| 503 | Redis unavailable (`WAITING_ROOM_UNAVAILABLE`) or bounded cleanup still pending (`QUEUE_CLEANUP_PENDING`). The backend fails closed. |
+| 503 | Waiting Room Redis unavailable (`WAITING_ROOM_UNAVAILABLE`), Event cache unavailable (`EVENT_CACHE_UNAVAILABLE`), or bounded cleanup pending (`QUEUE_CLEANUP_PENDING`). |
 
 Examples use placeholders for the returned tokens:
 
@@ -96,24 +107,27 @@ BASE=http://127.0.0.1:58080/api/v1/events/demo/waiting-room
 KEY=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 curl -fsS -X POST -H "Idempotency-Key: $KEY" "$BASE/join/"
 curl -fsS -H "X-Queue-Ticket: <queue_ticket>" "$BASE/status/"
+curl -fsS -X POST -H "X-Queue-Ticket: <queue_ticket>" "$BASE/heartbeat/"
 curl -fsS -X POST -H "Authorization: Bearer <admission_token>" "$BASE/heartbeat/"
 curl -fsS -X POST -H "X-Queue-Ticket: <queue_ticket>" "$BASE/leave/"
 ```
 
-The browser saves credentials in tab-scoped `sessionStorage`, reuses them on refresh and adds 0–5 seconds jitter to a minimum 15-second polling interval. Waiting TTL is an absolute deadline; polls do not extend it. The page stops polling after admission, so a browser left idle doesn't hold its slot forever. A future purchase flow can call heartbeat while active.
+The browser restores the Queue Ticket from tab-scoped `sessionStorage` and uses `POST heartbeat` while waiting. The default cadence is 15 seconds plus 0–5 seconds jitter. The page stops waiting heartbeats on admission or leave. It backs off on 429/503 and network errors, and offers a fresh join after `EXPIRED`.
 
-Queue Tickets, idempotency keys and Admission Tokens are anonymous **bearer credentials** in this design. A holder can use them. Separate tabs or devices may acquire separate sessions. Admission Token signing includes event ID, session ID, lease version and expiry; it does not hide the payload. A future protected endpoint must look up the event and call `WaitingRoom(event.pk).verify_admission(token)`. Treat `InvalidCredential` as denied and `WaitingRoomUnavailable` as a fail-closed 503. Always enforce separate purchase authorization and transactional inventory rules.
+Queue Tickets, idempotency keys and Admission Tokens are anonymous **bearer credentials** in this design. A holder can use them. Separate tabs or devices may acquire separate sessions. Admission Token signing includes event ID, session ID, lease version and expiry; it does not hide the payload. A future protected endpoint must check the Event flags with `get_event_metadata(slug)` and call `WaitingRoom(metadata["id"]).verify_admission(token)`. Treat `InvalidCredential` as denied and `WaitingRoomUnavailable` as a fail-closed 503. Always enforce separate purchase authorization and transactional inventory rules.
 
 ## Local defaults
 
 | Setting | Default |
 | --- | --- |
 | `WAITING_ROOM_REDIS_URL` | `redis://127.0.0.1:56380/2` |
-| `WAITING_ROOM_REDIS_PREFIX` | `eventflow:wr:v1` |
+| `WAITING_ROOM_REDIS_PREFIX` | `eventflow:wr` (application appends `:v2`) |
 | `WAITING_ROOM_ADMISSION_RATE` | 5 tokens/s |
 | `WAITING_ROOM_BUCKET_CAPACITY` | 10 tokens |
 | `WAITING_ROOM_MAX_ACTIVE_SESSIONS` | 100 |
-| `WAITING_ROOM_WAITING_TICKET_TTL` | 90 s |
+| `WAITING_ROOM_WAITING_IDLE_TTL` | 90 s of inactivity |
+| `WAITING_ROOM_MAX_WAITING_DURATION` | 86,400 s since first join |
+| `WAITING_ROOM_EVENT_CACHE_TTL` | 5 s |
 | `WAITING_ROOM_ACTIVE_LEASE_TTL` | 600 s |
 | `WAITING_ROOM_DISPATCH_BATCH_LIMIT` | 100; valid range 1–1000 |
 | `WAITING_ROOM_MAX_WAITING_SESSIONS` | 10,000 |
@@ -131,7 +145,7 @@ docker compose --profile edge logs --no-color --no-log-prefix web edge \
   | uv run --locked python scripts/waiting_room_metrics.py
 ```
 
-Pytest integration tests use PostgreSQL and isolated key prefixes on real Redis. Concurrency cases use one connection per concurrent caller and assert that the server-side connection IDs differ. Only test-owned Redis keys are removed.
+Pytest integration tests use PostgreSQL and isolated key prefixes on real Redis. Concurrency cases use one connection per concurrent caller and assert that the server-side connection IDs differ. Only test-owned Redis keys are removed. The limiter tests start isolated NGINX containers using the local config with reduced test-only thresholds, a loopback upstream and diagnostic response headers. The normal edge config is also tested through its actual Django upstream.
 
 Django emits structured API and Redis-operation records, and NGINX emits a credential-free access record with limiter outcomes. The summary computes API and Redis P50/P95/P99 from log samples, separates application and edge rejections, sums join and admission counts and reports per-event queue, live waiting/active and expiration metrics. `admission_rate` is the configured token rate. `admitted_users` counts grants during the log window; `queue_length` can include cleanup backlog, while `waiting_users` counts live entries. The log tool is for local analysis. Load tests and production thresholds remain open.
 

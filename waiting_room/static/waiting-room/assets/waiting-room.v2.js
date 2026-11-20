@@ -48,7 +48,7 @@ function render(data) {
   } else if (data.status === "WAITING") {
     persist({ admissionToken: null, terminal: false });
     show("正在排队。保留此标签页即可继续等待。", { canLeave: true, position: data.position });
-    schedule(() => request("status"), data.retry_after);
+    schedule(() => request("heartbeat"), data.retry_after);
   } else {
     persist({ admissionToken: null, terminal: data.status });
     show(data.status === "LEFT" ? "你已离开等候室。" : "本次排队或准入已过期。", { canJoin: true });
@@ -69,7 +69,7 @@ async function request(operation) {
       headers["X-Queue-Ticket"] = saved.ticket;
     }
     const response = await fetch(api + operation + "/", {
-      method: operation === "status" ? "GET" : "POST",
+      method: "POST",
       headers,
       cache: "no-store",
       signal: AbortSignal.timeout(9000),
@@ -116,7 +116,7 @@ if (!validEvent) {
     if (saved.terminal) {
       render({ status: saved.terminal });
     } else {
-      request(saved.ticket ? "status" : "join");
+      request(saved.ticket ? "heartbeat" : "join");
     }
   } catch {
     show("此浏览器无法保存排队状态，请允许站点存储后刷新。");

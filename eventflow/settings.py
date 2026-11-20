@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -61,11 +63,18 @@ DATABASES = {
     },
 }
 
+WAITING_ROOM_REDIS_TIMEOUT = float(os.environ.get("WAITING_ROOM_REDIS_TIMEOUT", "1"))
+
 CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
         "LOCATION": os.environ["DJANGO_CACHE_URL"],
         "KEY_PREFIX": "eventflow",
+        "OPTIONS": {
+            "socket_connect_timeout": WAITING_ROOM_REDIS_TIMEOUT,
+            "socket_timeout": WAITING_ROOM_REDIS_TIMEOUT,
+            "retry": Retry(NoBackoff(), 0),
+        },
     },
 }
 
@@ -88,17 +97,18 @@ CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_TASK_IGNORE_RESULT = True
 
 WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")
-WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr:v1")
+WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr").removesuffix(":v1").removesuffix(":v2")
 WAITING_ROOM_ADMISSION_RATE = float(os.environ.get("WAITING_ROOM_ADMISSION_RATE", "5"))
 WAITING_ROOM_BUCKET_CAPACITY = int(os.environ.get("WAITING_ROOM_BUCKET_CAPACITY", "10"))
 WAITING_ROOM_MAX_ACTIVE_SESSIONS = int(os.environ.get("WAITING_ROOM_MAX_ACTIVE_SESSIONS", "100"))
-WAITING_ROOM_WAITING_TICKET_TTL = int(os.environ.get("WAITING_ROOM_WAITING_TICKET_TTL", "90"))
+WAITING_ROOM_WAITING_IDLE_TTL = int(os.environ.get("WAITING_ROOM_WAITING_IDLE_TTL", "90"))
+WAITING_ROOM_MAX_WAITING_DURATION = int(os.environ.get("WAITING_ROOM_MAX_WAITING_DURATION", "86400"))
+WAITING_ROOM_EVENT_CACHE_TTL = int(os.environ.get("WAITING_ROOM_EVENT_CACHE_TTL", "5"))
 WAITING_ROOM_ACTIVE_LEASE_TTL = int(os.environ.get("WAITING_ROOM_ACTIVE_LEASE_TTL", "600"))
 WAITING_ROOM_DISPATCH_BATCH_LIMIT = int(os.environ.get("WAITING_ROOM_DISPATCH_BATCH_LIMIT", "100"))
 WAITING_ROOM_MAX_WAITING_SESSIONS = int(os.environ.get("WAITING_ROOM_MAX_WAITING_SESSIONS", "10000"))
 WAITING_ROOM_REPLAY_TTL = int(os.environ.get("WAITING_ROOM_REPLAY_TTL", "3600"))
 WAITING_ROOM_RETRY_AFTER = int(os.environ.get("WAITING_ROOM_RETRY_AFTER", "15"))
-WAITING_ROOM_REDIS_TIMEOUT = float(os.environ.get("WAITING_ROOM_REDIS_TIMEOUT", "1"))
 
 LOGGING = {
     "version": 1,

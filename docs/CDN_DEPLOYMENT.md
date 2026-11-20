@@ -7,7 +7,7 @@ Cloudflare 是外部 CDN。在本地验证里，浏览器直接访问 NGINX。�
 | 路径 | 规则 |
 | --- | --- |
 | 精确路径 `/waiting-room/` | 允许 HTML 缓存。NGINX 返回 `public, max-age=60, s-maxage=120`，Edge TTL 为 120 秒或采用同一短策略。HTML 为共享内容，活动 slug 由浏览器从 URL 读取。 |
-| `/waiting-room/assets/waiting-room.v1.css` 与 `.v1.js` | 缓存一年并使用 `immutable`。变更文件内容时发布新版本名，更新 HTML 和允许缓存的路径，再清理旧 HTML 缓存。 |
+| `/waiting-room/assets/waiting-room.v1.css` 与 `waiting-room.v2.js` | 缓存一年并使用 `immutable`。变更文件内容时发布新版本名，更新 HTML 和允许缓存的路径，再清理旧 HTML 缓存。 |
 | `/api/`、`/admin/`、订单、结算和其他动态路径 | 设置 Cloudflare Cache Rules 为 Bypass cache。生产规则仅允许上述精确静态路径进入缓存，检查其他通配规则不会覆盖动态绕过。 |
 
 Waiting Room 的 JSON 和 NGINX API 错误响应带 `Cache-Control: private, no-store`。源站保留该头。禁止通过 Cache Everything、Edge TTL 覆盖或 Workers 缓存任何排队位置、准入凭证或订单结果。检查 CDN 日志和请求抓包配置没有收集 `Authorization`、`X-Queue-Ticket` 或 `Idempotency-Key`。上线后从域名发请求，分别核对 HTML 和资源的缓存结果，以及 API 的 bypass/dynamic 行为。 [Cloudflare Cache Rules](https://developers.cloudflare.com/cache/how-to/cache-rules/)
@@ -19,6 +19,10 @@ Waiting Room 的 JSON 和 NGINX API 错误响应带 `Cache-Control: private, no-
 API 入口使用每 IP 30 请求/秒、90 burst 和 40 个并发连接，结合超时与 1 MiB 请求体限制。调整前用实际访问分布测量 NAT 共享 IP 的影响。NGINX `limit_req` 使用 **Leaky Bucket** 控制边缘请求速率；Redis 的 **Token Bucket** 按活动控制授予准入资格的速率。两层还需要分别监测。 [NGINX limit_req](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) · [NGINX limit_conn](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)
 
 生产部署使用 `infra/nginx/cloudflare.conf.example` 作为独立站点配置。将 `server_name`、证书和 Django 上游替换为实值，使用生产 WSGI 服务器，禁用 Django DEBUG，配置 `DJANGO_ALLOWED_HOSTS`，并放置共享路由、限流配置及静态文件。本地 Docker profile 内的 `runserver` 只用于验证。生产使用 Cloudflare Full (strict) 和有效源站证书。
+
+本轮浏览器改用 `POST heartbeat`，默认每 15–20 秒续期一次。部署时应更新静态 JS 的缓存路径并清理旧 HTML 缓存，避免旧页面继续将只读 `GET status` 当作续期。生产默认限流参数保持原值；集成测试用独立 NGINX 容器验证突发、并发连接、伪造头和正常心跳。
+
+源站的 Redis 使用 AOF 和 `noeviction`。多个逻辑库共用一个 Redis 实例，容量或故障会影响缓存与准入。写入失败时 Django 返回明确的 503。持久化、恢复和 v2 迁移限制见 [Waiting Room 文档](WAITING_ROOM.md#redis-key-model)。
 
 ## 源站与可信 IP
 

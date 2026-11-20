@@ -9,13 +9,29 @@ from uuid import uuid4
 import pytest
 from django.contrib import admin
 from django.core import signing
+from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from redis import Redis
 from rest_framework.test import APIClient
 
+from events.metadata import event_cache_key
 from events.models import Event
 from waiting_room import services
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def isolated_event_cache(settings):
+    prefix = f"eventflow:test:event:{uuid4().hex}"
+    config = settings.CACHES["default"]
+    settings.CACHES = {"default": {**config, "KEY_PREFIX": prefix}}
+    yield
+    with Redis.from_url(config["LOCATION"], decode_responses=True) as conn:
+        owned = list(conn.scan_iter(match=f"{prefix}:*"))
+        if owned:
+            conn.unlink(*owned)
 
 
 @pytest.fixture
@@ -25,7 +41,7 @@ def redis_db(settings):
     settings.WAITING_ROOM_BUCKET_CAPACITY = 10
     settings.WAITING_ROOM_ADMISSION_RATE = 0.001
     settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 100
-    settings.WAITING_ROOM_WAITING_TICKET_TTL = 20
+    settings.WAITING_ROOM_WAITING_IDLE_TTL = 20
     settings.WAITING_ROOM_ACTIVE_LEASE_TTL = 20
     settings.WAITING_ROOM_DISPATCH_BATCH_LIMIT = 100
     settings.WAITING_ROOM_REPLAY_TTL = 30
@@ -64,6 +80,19 @@ def status_api(client, event, ticket):
     return client.get(api_path(event, "status"), headers={"X-Queue-Ticket": ticket})
 
 
+def heartbeat_api(client, event, ticket):
+    return client.post(api_path(event, "heartbeat"), headers={"X-Queue-Ticket": ticket})
+
+
+def redis_ms(conn):
+    seconds, micros = conn.time()
+    return seconds * 1000 + micros // 1000
+
+
+def session_key(room, ticket):
+    return f"{room.root}:session:{ticket}"
+
+
 def eventually(check, timeout=3):
     end = monotonic() + timeout
     while monotonic() < end:
@@ -74,22 +103,25 @@ def eventually(check, timeout=3):
     pytest.fail("Redis deadline/refill condition did not become true")
 
 
-def test_event_join_gating_and_private_cache_headers(redis_db, event):
+def test_event_join_gating_and_private_cache_headers(redis_db, event, django_capture_on_commit_callbacks):
     client = APIClient()
     assert admin.site.is_registered(Event)
     missing_key = client.post(api_path(event, "join"))
     assert missing_key.status_code == 400
     event.is_published = False
-    event.save()
+    with django_capture_on_commit_callbacks(execute=True):
+        event.save()
     unpublished = join_api(client, event)
     assert unpublished.status_code == 404
     event.is_published = True
     event.waiting_room_enabled = False
-    event.save()
+    with django_capture_on_commit_callbacks(execute=True):
+        event.save()
     disabled = join_api(client, event)
     assert disabled.status_code == 404
     event.waiting_room_enabled = True
-    event.save()
+    with django_capture_on_commit_callbacks(execute=True):
+        event.save()
 
     key = uuid4().hex
     joined = join_api(client, event, key)
@@ -122,7 +154,10 @@ def test_fifo_position_and_leave_reentry(room, redis_db, settings, event):
     assert room.join(key)["session_id"] == first["session_id"]
 
     token = room.issue_token(blocker)
-    assert room.leave(token=token)["status"] == "LEFT"
+    left = room.leave(token=token)
+    assert left["status"] == "LEFT"
+    assert left["admitted_users"] == 1
+    assert redis_db.zrange(room.keys[2], 0, -1) == [first["session_id"]]
     assert room.leave(token=token)["status"] == "LEFT"
     assert room.status(third["session_id"])["position"] == 2
     assert room.status(first["session_id"])["status"] == "ADMITTED"
@@ -164,7 +199,7 @@ def test_token_bucket_refills_using_real_redis_time(room, settings, event):
     assert room.join(uuid4().hex)["status"] == "ADMITTED"
     queued = room.join(uuid4().hex)
     assert queued["status"] == "WAITING"
-    eventually(lambda: room.status(queued["session_id"])["status"] == "ADMITTED")
+    eventually(lambda: room.waiting_heartbeat(queued["session_id"])["status"] == "ADMITTED")
 
 
 def parallel_calls(monkeypatch, redis_url, arguments, call):
@@ -209,9 +244,9 @@ def test_concurrent_dispatch_preserves_fifo_and_active_limit(redis_db, settings,
     blockers = [room.join(uuid4().hex)["session_id"] for _ in range(3)]
     requests = [room.join(uuid4().hex)["session_id"] for _ in range(8)]
     assert redis_db.zrange(room.keys[0], 0, -1) == requests
-    for ticket in blockers:
-        room.leave(ticket=ticket)
-    parallel_calls(monkeypatch, settings.WAITING_ROOM_REDIS_URL, requests[::-1], room.status)
+    expired = redis_ms(redis_db) - 1
+    redis_db.zadd(room.keys[2], dict.fromkeys(blockers, expired))
+    parallel_calls(monkeypatch, settings.WAITING_ROOM_REDIS_URL, requests[::-1], room.waiting_heartbeat)
     assert set(redis_db.zrange(room.keys[2], 0, -1)) == set(requests[:3])
     assert redis_db.zrange(room.keys[0], 0, -1) == requests[3:]
 
@@ -223,7 +258,7 @@ def test_expired_active_lease_releases_slot(redis_db, settings, event):
     admitted = room.join(uuid4().hex)
     waiting = room.join(uuid4().hex)
     assert waiting["status"] == "WAITING"
-    eventually(lambda: room.status(waiting["session_id"])["status"] == "ADMITTED")
+    eventually(lambda: room.waiting_heartbeat(waiting["session_id"])["status"] == "ADMITTED")
     assert room.status(admitted["session_id"])["status"] == "EXPIRED"
     with pytest.raises(services.InvalidCredential):
         room.verify_admission(room.issue_token(admitted))
@@ -231,12 +266,12 @@ def test_expired_active_lease_releases_slot(redis_db, settings, event):
 
 def test_bounded_pruning_does_not_block_expired_head(redis_db, settings, event):
     settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 1
-    settings.WAITING_ROOM_WAITING_TICKET_TTL = 1
+    settings.WAITING_ROOM_WAITING_IDLE_TTL = 1
     settings.WAITING_ROOM_DISPATCH_BATCH_LIMIT = 1
     room = services.WaitingRoom(event.pk)
     blocker = room.join(uuid4().hex)
     expired = [room.join(uuid4().hex) for _ in range(4)]
-    settings.WAITING_ROOM_WAITING_TICKET_TTL = 10
+    settings.WAITING_ROOM_WAITING_IDLE_TTL = 10
     room = services.WaitingRoom(event.pk)
     survivor = room.join(uuid4().hex)
     assert survivor["position"] == 5
@@ -248,7 +283,7 @@ def test_bounded_pruning_does_not_block_expired_head(redis_db, settings, event):
     eventually(past_deadline)
     room.leave(ticket=blocker["session_id"])
     assert room.status(survivor["session_id"])["status"] == "BUSY"
-    eventually(lambda: room.status(survivor["session_id"])["status"] == "ADMITTED")
+    eventually(lambda: room.waiting_heartbeat(survivor["session_id"])["status"] == "ADMITTED")
     for row in expired:
         assert room.status(row["session_id"])["status"] == "EXPIRED"
 
@@ -303,13 +338,21 @@ def test_admission_requires_valid_signature_event_and_live_redis_lease(room, red
 
 def test_redis_unavailable_fails_closed(room, settings, event):
     client = APIClient()
-    token = room.issue_token(room.join(uuid4().hex))
+    joined = room.join(uuid4().hex)
+    ticket = joined["session_id"]
+    token = room.issue_token(joined)
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
         settings.WAITING_ROOM_REDIS_URL = f"redis://127.0.0.1:{port}/2"
-        for response in (join_api(client, event), client.post(api_path(event, "heartbeat"),
-                headers={"Authorization": f"Bearer {token}"})):
+        for response in (
+            join_api(client, event),
+            status_api(client, event, ticket),
+            heartbeat_api(client, event, ticket),
+            client.post(api_path(event, "heartbeat"), headers={"Authorization": f"Bearer {token}"}),
+            client.post(api_path(event, "leave"), headers={"X-Queue-Ticket": ticket}),
+            client.post(api_path(event, "leave"), headers={"Authorization": f"Bearer {token}"}),
+        ):
             assert response.status_code == 503
             assert response.json()["code"] == "WAITING_ROOM_UNAVAILABLE"
             assert response.headers["Cache-Control"] == "private, no-store"
@@ -331,6 +374,188 @@ def test_queue_full_rejects_new_join_but_allows_replay(redis_db, settings, event
     assert response.json()["code"] == "QUEUE_FULL"
     assert int(response.headers["Retry-After"]) > 0
     assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_waiting_heartbeat_preserves_fifo_and_renews_after_original_90_seconds(redis_db, settings, event):
+    settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 1
+    settings.WAITING_ROOM_WAITING_IDLE_TTL = 90
+    room = services.WaitingRoom(event.pk)
+    room.join(uuid4().hex)  # Keep the only active slot occupied.
+    client = APIClient()
+    first = join_api(client, event).json()
+    second = join_api(client, event).json()
+    ticket = first["queue_ticket"]
+    key = session_key(room, ticket)
+    scores = redis_db.zrange(room.keys[0], 0, -1, withscores=True)
+    original = redis_db.hgetall(key)
+    assert int(original["max_wait_until"]) - int(original["expires_at"]) == (86400 - 90) * 1000
+
+    # Represent an arrival 120s ago whose last heartbeat was 60s ago, using Redis wall time.
+    maximum = int(original["max_wait_until"]) - 120_000
+    old_deadline = int(original["expires_at"]) - 60_000
+    redis_db.hset(key, mapping={"max_wait_until": maximum, "expires_at": old_deadline})
+    redis_db.zadd(room.keys[1], {ticket: old_deadline})
+    result = heartbeat_api(client, event, ticket)
+    assert result.status_code == 200
+    assert result.json()["status"] == "WAITING"
+    assert result.json()["position"] == 1
+    assert status_api(client, event, second["queue_ticket"]).json()["position"] == 2
+    assert int(redis_db.hget(key, "expires_at")) > old_deadline
+    assert int(redis_db.hget(key, "max_wait_until")) == maximum
+    assert redis_db.zrange(room.keys[0], 0, -1, withscores=True) == scores
+
+
+def test_idle_expiry_cannot_restore_position_or_duplicate_idempotent_join(redis_db, settings, event):
+    settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 1
+    settings.WAITING_ROOM_WAITING_IDLE_TTL = 1
+    settings.WAITING_ROOM_MAX_WAITING_SESSIONS = 1
+    room = services.WaitingRoom(event.pk)
+    room.join(uuid4().hex)
+    key = uuid4().hex
+    waiting = room.join(key)
+    ticket = waiting["session_id"]
+    eventually(lambda: redis_ms(redis_db) >= waiting["expires_at"])
+    assert room.waiting_heartbeat(ticket)["status"] == "EXPIRED"
+    replay = room.join(key)
+    assert replay["status"] == "EXPIRED"
+    assert replay["session_id"] == ticket
+    rejoined = room.join(uuid4().hex)
+    assert rejoined["position"] == 1
+    assert rejoined["session_id"] != ticket
+    assert redis_db.zscore(room.keys[0], rejoined["session_id"]) == 3
+
+
+def test_waiting_heartbeat_never_extends_absolute_deadline(redis_db, settings, event):
+    settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 1
+    settings.WAITING_ROOM_WAITING_IDLE_TTL = 5
+    settings.WAITING_ROOM_MAX_WAITING_DURATION = 1
+    room = services.WaitingRoom(event.pk)
+    room.join(uuid4().hex)
+    waiting = room.join(uuid4().hex)
+    ticket = waiting["session_id"]
+    maximum = int(redis_db.hget(session_key(room, ticket), "max_wait_until"))
+    assert room.waiting_heartbeat(ticket)["expires_at"] == maximum
+    eventually(lambda: redis_ms(redis_db) >= maximum)
+    assert room.waiting_heartbeat(ticket)["status"] == "EXPIRED"
+
+
+def test_status_does_not_write_room_state_or_fill_event_cache(redis_db, settings, event):
+    settings.WAITING_ROOM_BUCKET_CAPACITY = 1
+    settings.WAITING_ROOM_ADMISSION_RATE = 2
+    room = services.WaitingRoom(event.pk)
+    room.join(uuid4().hex)
+    head = room.join(uuid4().hex)["session_id"]
+    tail = room.join(uuid4().hex)["session_id"]
+    # A refill would admit someone, and there is an overdue entry to prune.
+    redis_db.hset(room.keys[4], mapping={"tokens": "0", "updated_at": redis_ms(redis_db) - 1000})
+    redis_db.zadd(room.keys[1], {head: redis_ms(redis_db) - 1})
+
+    def snapshot():
+        with Redis.from_url(settings.WAITING_ROOM_REDIS_URL) as conn:
+            return {
+                key: (conn.dump(key), conn.pexpiretime(key))
+                for key in conn.scan_iter(match=room.root + ":*")
+            }
+
+    cache.delete(event_cache_key(event.slug))
+    before = snapshot()
+    client = APIClient()
+    assert status_api(client, event, head).json() == {"status": "EXPIRED"}
+    busy = status_api(client, event, tail)
+    assert busy.status_code == 503
+    assert busy.json()["code"] == "QUEUE_CLEANUP_PENDING"
+    assert snapshot() == before
+    assert cache.get(event_cache_key(event.slug), "missing") == "missing"
+
+
+def test_heartbeat_rejects_two_credentials(redis_db, event):
+    client = APIClient()
+    admitted = join_api(client, event).json()
+    result = client.post(api_path(event, "heartbeat"), headers={
+        "X-Queue-Ticket": admitted["queue_ticket"],
+        "Authorization": f"Bearer {admitted['admission_token']}",
+    })
+    assert result.status_code == 400
+    assert result.json()["code"] == "AMBIGUOUS_CREDENTIAL"
+    assert result.headers["Cache-Control"] == "private, no-store"
+
+
+def test_event_cache_hits_share_metadata_and_closing_invalidates(redis_db, event, django_capture_on_commit_callbacks):
+    client = APIClient()
+    with CaptureQueriesContext(connection) as uncached:
+        admitted = join_api(client, event).json()
+    assert any('"events_event"' in query["sql"] for query in uncached)
+    with CaptureQueriesContext(connection) as cached:
+        assert join_api(APIClient(), event).status_code == 200
+        assert status_api(APIClient(), event, admitted["queue_ticket"]).status_code == 200
+        assert heartbeat_api(APIClient(), event, admitted["queue_ticket"]).status_code == 200
+    assert not any('"events_event"' in query["sql"] for query in cached)
+
+    with django_capture_on_commit_callbacks(execute=True) as callbacks:
+        persisted_slug = event.slug
+        event.slug = "unsaved-slug"
+        event.waiting_room_enabled = False
+        event.save(update_fields=["waiting_room_enabled"])
+        event.slug = persisted_slug
+        assert cache.get(event_cache_key(event.slug))["waiting_room_enabled"]
+    assert len(callbacks) == 1
+    assert cache.get(event_cache_key(event.slug)) is None
+    for response in (
+        join_api(client, event),
+        status_api(client, event, admitted["queue_ticket"]),
+        heartbeat_api(client, event, admitted["queue_ticket"]),
+        client.post(api_path(event, "heartbeat"), headers={
+            "Authorization": f"Bearer {admitted['admission_token']}",
+        }),
+        client.post(api_path(event, "leave"), headers={"X-Queue-Ticket": admitted["queue_ticket"]}),
+    ):
+        assert response.status_code == 404
+
+
+def test_event_creation_rename_and_delete_invalidate_affected_slugs(redis_db, django_capture_on_commit_callbacks):
+    client = APIClient()
+    new_event = Event(name="Renamed sale", slug="original", is_published=True, waiting_room_enabled=True)
+    assert join_api(client, new_event).status_code == 404
+    with django_capture_on_commit_callbacks(execute=True):
+        new_event.save()
+    assert join_api(client, new_event).status_code == 200
+    original_slug = new_event.slug
+    new_event.slug = "renamed"
+    assert join_api(client, new_event).status_code == 404
+    with django_capture_on_commit_callbacks(execute=True):
+        new_event.save()
+    assert cache.get(event_cache_key(original_slug)) is None
+    assert join_api(client, new_event).status_code == 200
+    with django_capture_on_commit_callbacks(execute=True):
+        new_event.delete()
+    assert join_api(client, new_event).status_code == 404
+
+
+def test_event_cache_outage_refuses_without_database_queries(redis_db, settings, event):
+    client = APIClient()
+    admitted = join_api(client, event).json()
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+        settings.CACHES = {"default": {
+            **settings.CACHES["default"],
+            "LOCATION": f"redis://127.0.0.1:{port}/1",
+        }}
+        with CaptureQueriesContext(connection) as queries:
+            responses = (
+                join_api(client, event),
+                status_api(client, event, admitted["queue_ticket"]),
+                heartbeat_api(client, event, admitted["queue_ticket"]),
+                client.post(api_path(event, "heartbeat"), headers={
+                    "Authorization": f"Bearer {admitted['admission_token']}",
+                }),
+                client.post(api_path(event, "leave"), headers={"X-Queue-Ticket": admitted["queue_ticket"]}),
+            )
+        assert not queries
+        for response in responses:
+            assert response.status_code == 503
+            assert response.json()["code"] == "EVENT_CACHE_UNAVAILABLE"
+            assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_metrics_do_not_log_credentials(monkeypatch, event, redis_db):

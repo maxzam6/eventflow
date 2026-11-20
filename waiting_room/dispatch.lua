@@ -2,9 +2,9 @@
 local queue, waiting, active, sequence, bucket = unpack(KEYS)
 local root, operation, session_id, lease_id, request_key = unpack(ARGV)
 local claim_expiry = tonumber(ARGV[6])
-local capacity, rate, max_active, waiting_ttl, lease_ttl, batch, replay_ttl, max_waiting =
-    tonumber(ARGV[7]), tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10]),
-    tonumber(ARGV[11]), tonumber(ARGV[12]), tonumber(ARGV[13]), tonumber(ARGV[14])
+local capacity, rate, max_active = tonumber(ARGV[7]), tonumber(ARGV[8]), tonumber(ARGV[9])
+local idle_ttl, max_wait, lease_ttl = tonumber(ARGV[10]), tonumber(ARGV[11]), tonumber(ARGV[12])
+local batch, replay_ttl, max_waiting = tonumber(ARGV[13]), tonumber(ARGV[14]), tonumber(ARGV[15])
 
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
@@ -19,10 +19,11 @@ local function idem_key(digest)
 end
 
 local function load(id)
-    return redis.call('HMGET', session_key(id), 'state', 'expires_at', 'lease', 'idem')
+    return redis.call('HMGET', session_key(id), 'state', 'expires_at', 'lease', 'idem', 'max_wait_until')
 end
 
-local function keep(id, digest, ttl)
+local function keep(id, digest, deadline)
+    local ttl = deadline - now + replay_ttl
     redis.call('PEXPIRE', session_key(id), ttl)
     redis.call('PEXPIRE', idem_key(digest), ttl)
 end
@@ -33,7 +34,7 @@ local function finish(id, state, record)
     redis.call('ZREM', active, id)
     if record[1] then
         redis.call('HSET', session_key(id), 'state', state)
-        keep(id, record[4], replay_ttl)
+        keep(id, record[4], now)
     end
 end
 
@@ -47,14 +48,33 @@ local function expire(id, record, state)
 end
 
 local function prune(index, state)
-    local expired = redis.call('ZRANGEBYSCORE', index, '-inf', now, 'LIMIT', 0, batch)
-    for _, id in ipairs(expired) do
+    local expired_ids = redis.call('ZRANGEBYSCORE', index, '-inf', now, 'LIMIT', 0, batch)
+    for _, id in ipairs(expired_ids) do
         expire(id, load(id), state)
     end
 end
 
+local function prune_expired()
+    prune(waiting, 'WAITING')
+    prune(active, 'ADMITTED')
+end
+
 local function live_count(index)
     return redis.call('ZCOUNT', index, '(' .. now, '+inf')
+end
+
+local function expired(record, id)
+    local deadline = tonumber(record[2])
+    if not deadline or deadline <= now then
+        return true
+    end
+    if record[1] == 'WAITING' then
+        local maximum = tonumber(record[5])
+        local score = tonumber(redis.call('ZSCORE', waiting, id))
+        return not maximum or maximum <= now or not score or score <= now
+    end
+    local score = tonumber(redis.call('ZSCORE', active, id))
+    return not score or score <= now
 end
 
 local function dispatch()
@@ -64,7 +84,6 @@ local function dispatch()
     local tokens = math.min(capacity, (tonumber(values[1]) or capacity) + (tick - last) * rate / 1000)
     local slots = math.max(0, max_active - live_count(active))
 
-    -- Inspect a bounded block of the queue even if stale entries have accumulated.
     if slots > 0 and tokens >= 1 then
         local heads = redis.call('ZRANGE', queue, 0, batch - 1)
         for _, id in ipairs(heads) do
@@ -72,15 +91,15 @@ local function dispatch()
                 break
             end
             local record = load(id)
-            if record[1] ~= 'WAITING' or tonumber(record[2]) <= now then
+            if record[1] ~= 'WAITING' or expired(record, id) then
                 expire(id, record, 'WAITING')
             else
-                local expires_at = now + lease_ttl
+                local deadline = now + lease_ttl
                 redis.call('ZREM', queue, id)
                 redis.call('ZREM', waiting, id)
-                redis.call('ZADD', active, expires_at, id)
-                redis.call('HSET', session_key(id), 'state', 'ADMITTED', 'expires_at', expires_at)
-                keep(id, record[4], lease_ttl + replay_ttl)
+                redis.call('ZADD', active, deadline, id)
+                redis.call('HSET', session_key(id), 'state', 'ADMITTED', 'expires_at', deadline)
+                keep(id, record[4], deadline)
                 admitted_count = admitted_count + 1
                 tokens = tokens - 1
                 slots = slots - 1
@@ -99,55 +118,69 @@ local function reply(state, id, deadline, lease, position)
     })
 end
 
-local function expired(record, id)
-    local deadline = tonumber(record[2])
-    if record[1] == 'WAITING' then
-        local score = tonumber(redis.call('ZSCORE', waiting, id))
-        return not score or score <= now
-    elseif record[1] == 'ADMITTED' then
-        local score = tonumber(redis.call('ZSCORE', active, id))
-        return not score or score <= now
+local function read_state(id)
+    local record = load(id)
+    local state, deadline = record[1], tonumber(record[2])
+    if state == 'LEFT' or state == 'EXPIRED' then
+        return reply(state, id, deadline)
     end
-    return not deadline or deadline <= now
+    if not state or expired(record, id) then
+        return reply('EXPIRED', id, deadline)
+    end
+    if state == 'WAITING' then
+        local rank = redis.call('ZRANK', queue, id)
+        if not rank then
+            return reply('EXPIRED', id, deadline)
+        end
+        -- Stale entries may make a waiting rank inaccurate until a write path prunes them.
+        if redis.call('ZCOUNT', waiting, '-inf', now) > 0 then
+            return reply('BUSY')
+        end
+        return reply('WAITING', id, deadline, nil, rank + 1)
+    end
+    return reply(state, id, deadline, record[3])
 end
 
-if operation == 'join' or operation == 'status' then
-    prune(waiting, 'WAITING')
-    prune(active, 'ADMITTED')
-    if operation == 'join' then
-        local key = idem_key(request_key)
-        local prior = redis.call('GET', key)
-        if prior then
-            session_id = prior
-        else
+if operation == 'status' then
+    return read_state(session_id)
+end
+
+if operation == 'join' then
+    prune_expired()
+    local dispatched = false
+    local key = idem_key(request_key)
+    local prior = redis.call('GET', key)
+    if prior then
+        session_id = prior
+    else
+        if live_count(waiting) >= max_waiting then
+            dispatch()
+            dispatched = true
             if live_count(waiting) >= max_waiting then
-                dispatch()
-                if live_count(waiting) >= max_waiting then
-                    return reply('FULL')
-                end
-                -- Do not run another dispatch in this request.
-                operation = 'enroll'
+                return reply('FULL')
             end
-            local order = redis.call('INCR', sequence)
-            local expires_at = now + waiting_ttl
-            redis.call('SET', key, session_id, 'PX', waiting_ttl + replay_ttl)
-            redis.call('HSET', session_key(session_id),
-                'state', 'WAITING', 'expires_at', expires_at, 'lease', lease_id, 'idem', request_key)
-            keep(session_id, request_key, waiting_ttl + replay_ttl)
-            redis.call('ZADD', queue, order, session_id)
-            redis.call('ZADD', waiting, expires_at, session_id)
         end
+        local order = redis.call('INCR', sequence)
+        local maximum = now + max_wait
+        local deadline = math.min(now + idle_ttl, maximum)
+        redis.call('SET', key, session_id, 'PX', deadline - now + replay_ttl)
+        redis.call('HSET', session_key(session_id), 'state', 'WAITING', 'expires_at', deadline,
+            'lease', lease_id, 'idem', request_key, 'max_wait_until', maximum)
+        keep(session_id, request_key, deadline)
+        redis.call('ZADD', queue, order, session_id)
+        redis.call('ZADD', waiting, deadline, session_id)
     end
-    if operation ~= 'enroll' then
+    if not dispatched then
         dispatch()
     end
+    return read_state(session_id)
 end
 
 local record = load(session_id)
-local state, deadline, stored_lease = record[1], tonumber(record[2]), record[3]
+local state, deadline = record[1], tonumber(record[2])
 local signed = operation == 'heartbeat' or operation == 'validate' or
     (operation == 'leave' and lease_id ~= '')
-if signed and (stored_lease ~= lease_id or claim_expiry <= now
+if signed and (record[3] ~= lease_id or claim_expiry <= now
         or (state ~= 'ADMITTED' and not (operation == 'leave' and state == 'LEFT'))) then
     return reply('INVALID')
 end
@@ -157,30 +190,33 @@ end
 if state == 'EXPIRED' or state == 'LEFT' then
     return reply(state, session_id, deadline)
 end
-if expired(record, session_id) then
-    expire(session_id, record, state)
+if expired(record, session_id) or (state == 'WAITING' and not redis.call('ZSCORE', queue, session_id)) then
+    if operation ~= 'validate' then
+        expire(session_id, record, state)
+    end
     return reply(signed and 'INVALID' or 'EXPIRED', session_id, deadline)
 end
 if operation == 'leave' then
     finish(session_id, 'LEFT', record)
+    if state == 'ADMITTED' then
+        prune_expired()
+        dispatch()
+    end
     return reply('LEFT', session_id, deadline)
+end
+if operation == 'waiting_heartbeat' and state == 'WAITING' then
+    deadline = math.min(now + idle_ttl, tonumber(record[5]))
+    redis.call('HSET', session_key(session_id), 'expires_at', deadline)
+    redis.call('ZADD', waiting, deadline, session_id)
+    keep(session_id, record[4], deadline)
+    prune_expired()
+    dispatch()
+    return read_state(session_id)
 end
 if operation == 'heartbeat' and claim_expiry == deadline then
     deadline = math.max(deadline, now + lease_ttl)
     redis.call('ZADD', active, deadline, session_id)
     redis.call('HSET', session_key(session_id), 'expires_at', deadline)
-    keep(session_id, record[4], lease_ttl + replay_ttl)
+    keep(session_id, record[4], deadline)
 end
-if state == 'WAITING' then
-    -- If maintenance is behind, retry instead of reporting a rank inflated by stale tickets.
-    if redis.call('ZCOUNT', waiting, '-inf', now) > 0 then
-        return reply('BUSY')
-    end
-    local rank = redis.call('ZRANK', queue, session_id)
-    if not rank then
-        expire(session_id, record, 'WAITING')
-        return reply('EXPIRED', session_id, deadline)
-    end
-    return reply('WAITING', session_id, deadline, nil, rank + 1)
-end
-return reply(state, session_id, deadline, stored_lease)
+return reply(state, session_id, deadline, record[3])
