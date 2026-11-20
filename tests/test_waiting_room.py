@@ -2,7 +2,7 @@ import json
 import socket
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, local
+from threading import Barrier, Event as ThreadEvent, local
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -10,11 +10,12 @@ import pytest
 from django.contrib import admin
 from django.core import signing
 from django.core.cache import cache
-from django.db import connection
+from django.db import connection, connections
 from django.test.utils import CaptureQueriesContext
 from redis import Redis
 from rest_framework.test import APIClient
 
+from events import metadata
 from events.metadata import event_cache_key
 from events.models import Event
 from waiting_room import services
@@ -439,7 +440,7 @@ def test_waiting_heartbeat_never_extends_absolute_deadline(redis_db, settings, e
     assert room.waiting_heartbeat(ticket)["status"] == "EXPIRED"
 
 
-def test_status_does_not_write_room_state_or_fill_event_cache(redis_db, settings, event):
+def test_status_fills_event_cache_without_writing_room_state(redis_db, settings, event):
     settings.WAITING_ROOM_BUCKET_CAPACITY = 1
     settings.WAITING_ROOM_ADMISSION_RATE = 2
     room = services.WaitingRoom(event.pk)
@@ -460,12 +461,16 @@ def test_status_does_not_write_room_state_or_fill_event_cache(redis_db, settings
     cache.delete(event_cache_key(event.slug))
     before = snapshot()
     client = APIClient()
-    assert status_api(client, event, head).json() == {"status": "EXPIRED"}
-    busy = status_api(client, event, tail)
+    with CaptureQueriesContext(connection) as queries:
+        assert status_api(client, event, head).json() == {"status": "EXPIRED"}
+        busy = status_api(client, event, tail)
+    assert sum('"events_event"' in query["sql"] for query in queries) == 1
     assert busy.status_code == 503
     assert busy.json()["code"] == "QUEUE_CLEANUP_PENDING"
     assert snapshot() == before
-    assert cache.get(event_cache_key(event.slug), "missing") == "missing"
+    assert cache.get(event_cache_key(event.slug)) == {
+        "id": event.pk, "slug": event.slug, "is_published": True, "waiting_room_enabled": True,
+    }
 
 
 def test_heartbeat_rejects_two_credentials(redis_db, event):
@@ -529,6 +534,133 @@ def test_event_creation_rename_and_delete_invalidate_affected_slugs(redis_db, dj
     with django_capture_on_commit_callbacks(execute=True):
         new_event.delete()
     assert join_api(client, new_event).status_code == 404
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_event_cache_misses_issue_one_postgres_query(event, settings, monkeypatch):
+    settings.WAITING_ROOM_EVENT_CACHE_WAIT_MS = 1500
+    followers = 8
+    start = Barrier(followers, timeout=5)
+    load_event = metadata._read_event_metadata
+
+    def slow_read(slug):
+        result = load_event(slug)
+        sleep(0.10)  # Leave the real query's result in flight while followers wait.
+        return result
+
+    monkeypatch.setattr(metadata, "_read_event_metadata", slow_read)
+
+    def read():
+        key = event_cache_key(event.slug)
+        redis_id = cache._cache.get_client(write=True).client_id()
+        assert cache.get(key, metadata.MISS) is metadata.MISS
+        start.wait()
+        try:
+            with CaptureQueriesContext(connection) as captured:
+                result = metadata.get_event_metadata(event.slug)
+            event_queries = sum('"events_event"' in query["sql"] for query in captured)
+            return redis_id, event_queries, result
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=followers) as pool:
+        results = list(pool.map(lambda _: read(), range(followers)))
+    assert len({redis_id for redis_id, _, _ in results}) == followers
+    assert sum(queries for _, queries, _ in results) == 1
+    assert all(result["id"] == event.pk for _, _, result in results)
+
+
+def test_abandoned_event_cache_lock_expires_and_allows_fill(event, settings):
+    settings.WAITING_ROOM_EVENT_CACHE_WAIT_MS = 1000
+    key = event_cache_key(event.slug)
+    lock = cache.make_key(metadata.fill_lock_key(key))
+    url = settings.CACHES["default"]["LOCATION"]
+    with Redis.from_url(url, single_connection_client=True) as crashed_worker:
+        assert crashed_worker.set(lock, "abandoned-owner", nx=True, px=200)
+        assert crashed_worker.pttl(lock) > 0
+    # Disconnecting does not release the lock. The next caller waits for Redis TTL.
+    with CaptureQueriesContext(connection) as queries:
+        result = metadata.get_event_metadata(event.slug)
+    assert result["id"] == event.pk
+    assert sum('"events_event"' in query["sql"] for query in queries) == 1
+    with Redis.from_url(url) as redis_client:
+        assert not redis_client.exists(lock)
+
+
+def test_event_cache_lock_contention_times_out_with_503_without_postgres(event, settings):
+    settings.WAITING_ROOM_EVENT_CACHE_WAIT_MS = 40
+    key = event_cache_key(event.slug)
+    lock = cache.make_key(metadata.fill_lock_key(key))
+    with Redis.from_url(settings.CACHES["default"]["LOCATION"]) as redis_client:
+        assert redis_client.set(lock, "busy-owner", nx=True, px=5000)
+        with CaptureQueriesContext(connection) as queries:
+            response = join_api(APIClient(), event)
+        assert not queries
+        assert response.status_code == 503
+        assert response.json()["code"] == "EVENT_CACHE_BUSY"
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert int(response.headers["Retry-After"]) > 0
+        assert redis_client.get(lock) == b"busy-owner"
+        assert cache.get(key, metadata.MISS) is metadata.MISS
+
+
+@pytest.mark.django_db(transaction=True)
+def test_event_commit_revokes_inflight_fill_without_overwriting_or_unlocking_successor(event, settings, monkeypatch):
+    settings.WAITING_ROOM_EVENT_CACHE_WAIT_MS = 400
+    settings.WAITING_ROOM_EVENT_CACHE_LOCK_TTL_MS = 5000
+    old_read = ThreadEvent()
+    new_read = ThreadEvent()
+    resume_old = ThreadEvent()
+    resume_new = ThreadEvent()
+    load_event = metadata._read_event_metadata
+
+    def pause_after_postgres(slug):
+        result = load_event(slug)
+        if result["waiting_room_enabled"]:
+            old_read.set()
+            assert resume_old.wait(4)
+        else:
+            new_read.set()
+            assert resume_new.wait(4)
+        return result
+
+    def refill():
+        try:
+            return metadata.get_event_metadata(event.slug)
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(metadata, "_read_event_metadata", pause_after_postgres)
+    key = event_cache_key(event.slug)
+    lock = cache.make_key(metadata.fill_lock_key(key))
+    with Redis.from_url(settings.CACHES["default"]["LOCATION"]) as redis_client:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                stale = pool.submit(refill)
+                assert old_read.wait(4)
+                stale_owner = redis_client.get(lock)
+                assert stale_owner is not None
+
+                event.waiting_room_enabled = False
+                event.save(update_fields=["waiting_room_enabled"])
+                assert redis_client.get(lock) is None
+                fresh = pool.submit(refill)
+                assert new_read.wait(4)
+                fresh_owner = redis_client.get(lock)
+                assert fresh_owner is not None and fresh_owner != stale_owner
+
+                resume_old.set()
+                with pytest.raises(metadata.EventCacheBusy):
+                    stale.result(timeout=3)
+                assert redis_client.get(lock) == fresh_owner
+                assert cache.get(key, metadata.MISS) is metadata.MISS
+                resume_new.set()
+                assert fresh.result(timeout=3)["waiting_room_enabled"] is False
+            finally:
+                resume_old.set()
+                resume_new.set()
+        assert redis_client.get(lock) is None
+        assert cache.get(key)["waiting_room_enabled"] is False
 
 
 def test_event_cache_outage_refuses_without_database_queries(redis_db, settings, event):

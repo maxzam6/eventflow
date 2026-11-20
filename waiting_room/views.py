@@ -9,7 +9,7 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from events.metadata import EventCacheUnavailable, get_event_metadata
+from events.metadata import EventCacheBusy, EventCacheUnavailable, get_event_metadata
 
 from .services import (
     IDEMPOTENCY_KEY,
@@ -47,6 +47,8 @@ class WaitingRoomView(APIView):
         return response
 
     def handle_exception(self, exc):
+        if isinstance(exc, EventCacheBusy):
+            return self.retry_error("EVENT_CACHE_BUSY", 503)
         if isinstance(exc, EventCacheUnavailable):
             return self.retry_error("EVENT_CACHE_UNAVAILABLE", 503)
         if isinstance(exc, WaitingRoomUnavailable):
@@ -55,8 +57,8 @@ class WaitingRoomView(APIView):
             return Response({"code": "INVALID_CREDENTIAL"}, status=401)
         return super().handle_exception(exc)
 
-    def room(self, slug, *, populate_cache=True):
-        event = get_event_metadata(slug, populate=populate_cache)
+    def room(self, slug):
+        event = get_event_metadata(slug)
         if not event or not event["is_published"] or not event["waiting_room_enabled"]:
             raise Http404
         self.event_id = event["id"]
@@ -112,7 +114,7 @@ class JoinView(WaitingRoomView):
 class StatusView(WaitingRoomView):
     def get(self, request, slug):
         ticket = self.ticket(request)
-        room = self.room(slug, populate_cache=False)
+        room = self.room(slug)
         return self.render_state(room, room.status(ticket))
 
 

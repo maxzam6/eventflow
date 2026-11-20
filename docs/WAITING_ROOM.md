@@ -11,7 +11,7 @@ flowchart LR
     N --> S["Shared HTML / versioned assets"]
     N --> D["Django / DRF<br/>Join, status, heartbeat, leave"]
     D --> Cache[("Redis DB 1<br/>Event metadata, 5s")]
-    D -. "Cache miss" .-> PG[("PostgreSQL<br/>Event")]
+    D -. "Fill lease owner" .-> PG[("PostgreSQL<br/>Event")]
     D --> R[("Redis DB 2<br/>FIFO + bucket + active leases")]
     D -.-> F["Future protected purchase API<br/>Verify token and live lease"]
     R -.-> F
@@ -77,7 +77,11 @@ A Bearer heartbeat validates the signature, lease version, token deadline and Re
 
 ## Event metadata cache
 
-Django caches the Event ID, slug and publication/Waiting Room flags in Redis DB 1 for 5 seconds. After creation, update or deletion, Django invalidates affected slug keys with `transaction.on_commit`; a rename invalidates both slugs. All workers use the same cache. Event writers should use normal model saves or explicitly invalidate if using a bulk write that bypasses signals. An overlapping cache fill or an invalidation failure can leave metadata stale until its short TTL expires. A cold `GET status` may query PostgreSQL if the cache is healthy, but seeds no cache key. With an unavailable cache, requests return `503 EVENT_CACHE_UNAVAILABLE` without falling back to repeated PostgreSQL queries.
+Django caches the Event ID, slug and publication/Waiting Room flags in Redis DB 1 for 5 seconds. Published, disabled and missing Events all share the same per-slug fill protocol. Cache hits only read Redis. On a miss, a worker claims a short `SET NX PX` lease, rechecks the cache and queries PostgreSQL only as the fill owner. Other workers poll Redis with jitter. If the fill is still pending at the wait deadline, they receive `503 EVENT_CACHE_BUSY` with `Retry-After`. If Redis is unavailable, requests receive `503 EVENT_CACHE_UNAVAILABLE` without an unlocked PostgreSQL fallback.
+
+The Lua fill script checks the owner token before writing the cached value or releasing the lease. Creation, update and deletion invalidate both the value and its fill lease with a single Redis `DEL` in `transaction.on_commit`. A rename invalidates both slugs. A fill started before that invalidation cannot publish afterward, even if its database result arrives late. A stale owner also cannot release a successor's lease. `GET status` can warm the Event cache in DB 1; the queue, session and token state in DB 2 remain read-only.
+
+Event writers should use normal model saves or explicitly invalidate after bulk writes that bypass signals. The database commit and Redis invalidation are separate operations: a read already in flight can see the previous metadata. If invalidation fails, an old fill may still publish before its lease expires, and the cached value then lives for the existing 5-second TTL. A query that outlasts its fill lease can overlap a successor query, but loses permission to publish. Deploy all workers together when switching from the previous cache implementation so no old worker can publish without the ownership check.
 
 ## API
 
@@ -98,7 +102,7 @@ All paths below use `/api/v1/events/{slug}/waiting-room/`. The API returns JSON.
 | 401 | Missing, malformed, wrong-event, expired or invalid admission credential. Unknown but well-formed Queue Tickets return `200 EXPIRED`. |
 | 404 | Event missing, unpublished or disabled. |
 | 429 | Live queue at capacity (`QUEUE_FULL`) or NGINX limit (generic edge response). |
-| 503 | Waiting Room Redis unavailable (`WAITING_ROOM_UNAVAILABLE`), Event cache unavailable (`EVENT_CACHE_UNAVAILABLE`), or bounded cleanup pending (`QUEUE_CLEANUP_PENDING`). |
+| 503 | Waiting Room Redis unavailable (`WAITING_ROOM_UNAVAILABLE`), Event cache unavailable (`EVENT_CACHE_UNAVAILABLE`), Event cache fill timed out (`EVENT_CACHE_BUSY`), or bounded cleanup pending (`QUEUE_CLEANUP_PENDING`). |
 
 Examples use placeholders for the returned tokens:
 
@@ -128,6 +132,8 @@ Queue Tickets, idempotency keys and Admission Tokens are anonymous **bearer cred
 | `WAITING_ROOM_WAITING_IDLE_TTL` | 90 s of inactivity |
 | `WAITING_ROOM_MAX_WAITING_DURATION` | 86,400 s since first join |
 | `WAITING_ROOM_EVENT_CACHE_TTL` | 5 s |
+| `WAITING_ROOM_EVENT_CACHE_LOCK_TTL_MS` | 2,000 ms |
+| `WAITING_ROOM_EVENT_CACHE_WAIT_MS` | 250 ms for a contested fill |
 | `WAITING_ROOM_ACTIVE_LEASE_TTL` | 600 s |
 | `WAITING_ROOM_DISPATCH_BATCH_LIMIT` | 100; valid range 1–1000 |
 | `WAITING_ROOM_MAX_WAITING_SESSIONS` | 10,000 |
