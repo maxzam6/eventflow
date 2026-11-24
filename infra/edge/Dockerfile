@@ -7,6 +7,7 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev
 COPY manage.py ./
 COPY eventflow ./eventflow
+COPY accounts ./accounts
 COPY events ./events
 COPY waiting_room ./waiting_room
 CMD ["/app/.venv/bin/python", "manage.py", "runserver", "0.0.0.0:8000", "--noreload"]

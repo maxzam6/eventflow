@@ -27,7 +27,7 @@ pytestmark = pytest.mark.django_db
 def isolated_event_cache(settings):
     prefix = f"eventflow:test:event:{uuid4().hex}"
     config = settings.CACHES["default"]
-    settings.CACHES = {"default": {**config, "KEY_PREFIX": prefix}}
+    settings.CACHES = {**settings.CACHES, "default": {**config, "KEY_PREFIX": prefix}}
     yield
     with Redis.from_url(config["LOCATION"], decode_responses=True) as conn:
         owned = list(conn.scan_iter(match=f"{prefix}:*"))
@@ -669,10 +669,13 @@ def test_event_cache_outage_refuses_without_database_queries(redis_db, settings,
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
-        settings.CACHES = {"default": {
-            **settings.CACHES["default"],
-            "LOCATION": f"redis://127.0.0.1:{port}/1",
-        }}
+        settings.CACHES = {
+            **settings.CACHES,
+            "default": {
+                **settings.CACHES["default"],
+                "LOCATION": f"redis://127.0.0.1:{port}/1",
+            },
+        }
         with CaptureQueriesContext(connection) as queries:
             responses = (
                 join_api(client, event),

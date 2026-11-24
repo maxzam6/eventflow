@@ -20,6 +20,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    "accounts",
     "events",
     "waiting_room",
 ]
@@ -65,18 +66,32 @@ DATABASES = {
 
 WAITING_ROOM_REDIS_TIMEOUT = float(os.environ.get("WAITING_ROOM_REDIS_TIMEOUT", "1"))
 
+REDIS_CACHE_OPTIONS = {
+    "socket_connect_timeout": WAITING_ROOM_REDIS_TIMEOUT,
+    "socket_timeout": WAITING_ROOM_REDIS_TIMEOUT,
+    "retry": Retry(NoBackoff(), 0),
+}
+
 CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
         "LOCATION": os.environ["DJANGO_CACHE_URL"],
         "KEY_PREFIX": "eventflow",
-        "OPTIONS": {
-            "socket_connect_timeout": WAITING_ROOM_REDIS_TIMEOUT,
-            "socket_timeout": WAITING_ROOM_REDIS_TIMEOUT,
-            "retry": Retry(NoBackoff(), 0),
-        },
+        "OPTIONS": REDIS_CACHE_OPTIONS,
+    },
+    "sessions": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": os.environ.get("DJANGO_SESSION_CACHE_URL", "redis://127.0.0.1:56380/3"),
+        "KEY_PREFIX": "eventflow",
+        "OPTIONS": REDIS_CACHE_OPTIONS,
     },
 }
+
+SESSION_ENGINE = "django.contrib.sessions.backends.cache"
+SESSION_CACHE_ALIAS = "sessions"
+LOGIN_URL = "accounts:login"
+LOGIN_REDIRECT_URL = "accounts:login"
+LOGOUT_REDIRECT_URL = "accounts:login"
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": f"django.contrib.auth.password_validation.{validator}"}
