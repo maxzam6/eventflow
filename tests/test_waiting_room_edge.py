@@ -25,10 +25,10 @@ def test_nginx_static_cache_policy(edge_url):
         html = response.read().decode()
         assert response.status == 200
         assert "s-maxage=120" in response.headers["Cache-Control"]
-        assert "/waiting-room/assets/waiting-room.v2.js" in html
+        assert "/waiting-room/assets/waiting-room.v3.js" in html
         assert "Content-Security-Policy" in response.headers
 
-    for asset in ("waiting-room.v1.css", "waiting-room.v2.js"):
+    for asset in ("waiting-room.v1.css", "waiting-room.v3.js"):
         with urlopen(f"{edge_url}/waiting-room/assets/{asset}", timeout=5) as response:
             assert response.status == 200
             assert "max-age=31536000" in response.headers["Cache-Control"]
@@ -41,9 +41,9 @@ def test_nginx_proxies_personalized_api_with_no_store(edge_url):
     with pytest.raises(HTTPError) as error:
         urlopen(request, timeout=5)
     with error.value as response:
-        assert response.code == 404
+        assert response.code == 403
         assert response.headers.get_all("Cache-Control") == ["private, no-store"]
-        assert "detail" in json.load(response)
+        assert json.load(response) == {"code": "LOGIN_REQUIRED"}
 
 
 @pytest.fixture

@@ -112,7 +112,7 @@ CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_TASK_IGNORE_RESULT = True
 
 WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")
-WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr").removesuffix(":v1").removesuffix(":v2")
+WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr").removesuffix(":v3").removesuffix(":v2").removesuffix(":v1")
 WAITING_ROOM_ADMISSION_RATE = float(os.environ.get("WAITING_ROOM_ADMISSION_RATE", "5"))
 WAITING_ROOM_BUCKET_CAPACITY = int(os.environ.get("WAITING_ROOM_BUCKET_CAPACITY", "10"))
 WAITING_ROOM_MAX_ACTIVE_SESSIONS = int(os.environ.get("WAITING_ROOM_MAX_ACTIVE_SESSIONS", "100"))

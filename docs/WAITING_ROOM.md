@@ -1,6 +1,6 @@
 # Waiting Room V1
 
-Phase 1 implements anonymous admission for a single hot sale at a time. The event must be published and have Waiting Room enabled. Queue state is isolated per event. PostgreSQL persists only the minimal Event model. An admission lets the holder reach a future protected purchase API. It confers no ticket inventory or waitlist priority.
+Authenticated admission protects one hot sale at a time. The four Waiting Room routes require a Django session, and POST requests require CSRF. The event must be published and have Waiting Room enabled. Queue state is isolated per event. PostgreSQL persists only the minimal Event model. An admission lets the holder reach a future protected purchase API. It confers no ticket inventory or waitlist priority.
 
 ## Architecture
 
@@ -41,7 +41,7 @@ Open `http://127.0.0.1:58080/waiting-room/?event=demo`. For Admin setup, run Dja
 
 ## Redis key model
 
-Keys use `eventflow:wr:v2:{event:<event_id>}` by default. Set the base prefix via `WAITING_ROOM_REDIS_PREFIX`; the application appends `:v2`. Existing v1 credentials and queue positions expire from the client's perspective at rollout. v1 keys are left in Redis; review old event keys separately if reclaiming memory. Store credentials in headers and client storage, outside URLs and logs.
+Keys use `eventflow:wr:v3:{event:<event_id>}` by default. Set the base prefix via `WAITING_ROOM_REDIS_PREFIX`; the application appends `:v3`. The rollout starts a new queue for authenticated users. Existing v1/v2 anonymous positions and tokens cannot be reused. Older keys are left in Redis for separate cleanup. Store credentials in headers and client storage, outside URLs and logs.
 
 | Suffix | Type | Data |
 | --- | --- | --- |
@@ -50,14 +50,15 @@ Keys use `eventflow:wr:v2:{event:<event_id>}` by default. Set the base prefix vi
 | `:waiting` | Sorted Set | Session ID ordered by waiting deadline in Redis epoch milliseconds. |
 | `:active` | Sorted Set | Session ID ordered by active lease deadline in Redis epoch milliseconds. |
 | `:bucket` | Hash | Fractional token balance and last refill tick. |
-| `:session:<id>` | Hash | State, `expires_at` (idle or active deadline), `max_wait_until` (immutable waiting cap), lease version and idempotency digest. |
-| `:idem:<sha256>` | String | Maps one event-scoped Idempotency-Key digest to its original Queue Ticket. |
+| `:session:<id>` | Hash | Owner `user_id`, state, `expires_at`, `max_wait_until`, lease version and original idempotency digest. |
+| `:user:<user_id>` | String | The user's current session id, with TTL matching its live deadline. |
+| `:idem:<user_id>:<sha256>` | String | Maps a user's event-scoped Idempotency-Key digest to a Queue Ticket. |
 
 Redis DB 0 hosts the Celery broker, DB 1 the Django cache and DB 2 Waiting Room. These are logical databases on one instance. They share memory, CPU, disk and failure domains. Queue, sequence, bucket and session keys are admission state. Compose enables AOF and sets `maxmemory-policy noeviction`, with no fixed `maxmemory`. At a configured Redis memory limit writes can fail; cache or queue write errors return a safe 503. Size Redis before production and monitor memory, disk and Redis errors. An OS-level out-of-memory kill can make the whole instance unavailable. [Redis memory policies](https://redis.io/docs/latest/develop/reference/eviction/)
 
 AOF uses the container data volume. It can restore state after a restart when the volume and AOF are intact. The default `appendfsync everysec` can lose recent writes on an abrupt failure. Volume loss or rollback can invalidate live leases or recover older state. The single instance provides no automatic failover. Plan backups, restore drills and an operational rule for reopening admission after data loss. [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
 
-While a session is live, its records are retained through the deadline plus the replay window. After leave or expiry cleanup, terminal state and the idempotency mapping remain for the replay window. A replay during retention returns the original ticket and current state, including terminal state. Once the retention window elapses, replay safety for that old key ends. Start a new attempt with a new key after seeing `EXPIRED` or `LEFT`.
+While a session is live, every device with the same logged-in user gets that session from Join, even when its Idempotency-Key differs. Join checks the live mapping, handles idempotency and creates a session atomically in Lua. Different users may use the same key without sharing a session. Leave and expiry remove the user mapping only if it still points to the terminating session. The original creation key and session remain through the replay window. Other device keys have replay TTL assigned when first seen. With no live session, replay can return a terminal state; use a fresh key to rejoin after `EXPIRED` or `LEFT`.
 
 ## Atomic operation
 
@@ -85,7 +86,7 @@ Event writers should use normal model saves or explicitly invalidate after bulk 
 
 ## API
 
-All paths below use `/api/v1/events/{slug}/waiting-room/`. The API returns JSON. Responses, including DRF errors, carry `Cache-Control: private, no-store`.
+All paths below use `/api/v1/events/{slug}/waiting-room/`. The API returns JSON. Requests must carry the Django session cookie, and POSTs must also send `X-CSRFToken`. An authenticated `GET /accounts/session/` supplies a masked CSRF token. Responses, including DRF errors, carry `Cache-Control: private, no-store`.
 
 | Method and path | Headers | Success |
 | --- | --- | --- |
@@ -100,32 +101,36 @@ All paths below use `/api/v1/events/{slug}/waiting-room/`. The API returns JSON.
 | --- | --- |
 | 400 | Missing or malformed idempotency key, or both heartbeat credentials submitted (`AMBIGUOUS_CREDENTIAL`). |
 | 401 | Missing, malformed, wrong-event, expired or invalid admission credential. Unknown but well-formed Queue Tickets return `200 EXPIRED`. |
+| 403 | Missing Django session (`LOGIN_REQUIRED`) or failed CSRF check. |
 | 404 | Event missing, unpublished or disabled. |
 | 429 | Live queue at capacity (`QUEUE_FULL`) or NGINX limit (generic edge response). |
 | 503 | Waiting Room Redis unavailable (`WAITING_ROOM_UNAVAILABLE`), Event cache unavailable (`EVENT_CACHE_UNAVAILABLE`), Event cache fill timed out (`EVENT_CACHE_BUSY`), or bounded cleanup pending (`QUEUE_CLEANUP_PENDING`). |
 
-Examples use placeholders for the returned tokens:
+The examples assume you have signed in and have a private cookie jar named `cookies.txt`. Replace the queue and admission tokens with the returned values.
 
 ```bash
-BASE=http://127.0.0.1:58080/api/v1/events/demo/waiting-room
+ORIGIN=http://127.0.0.1:58080
+BASE=$ORIGIN/api/v1/events/demo/waiting-room
 KEY=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
-curl -fsS -X POST -H "Idempotency-Key: $KEY" "$BASE/join/"
-curl -fsS -H "X-Queue-Ticket: <queue_ticket>" "$BASE/status/"
-curl -fsS -X POST -H "X-Queue-Ticket: <queue_ticket>" "$BASE/heartbeat/"
-curl -fsS -X POST -H "Authorization: Bearer <admission_token>" "$BASE/heartbeat/"
-curl -fsS -X POST -H "X-Queue-Ticket: <queue_ticket>" "$BASE/leave/"
+CSRF=$(curl -fsS -b cookies.txt -c cookies.txt "$ORIGIN/accounts/session/" \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["csrf_token"])')
+curl -fsS -b cookies.txt -X POST -H "X-CSRFToken: $CSRF" -H "Idempotency-Key: $KEY" "$BASE/join/"
+curl -fsS -b cookies.txt -H 'X-Queue-Ticket: <queue_ticket>' "$BASE/status/"
+curl -fsS -b cookies.txt -X POST -H "X-CSRFToken: $CSRF" -H 'X-Queue-Ticket: <queue_ticket>' "$BASE/heartbeat/"
+curl -fsS -b cookies.txt -X POST -H "X-CSRFToken: $CSRF" -H 'Authorization: Bearer <admission_token>' "$BASE/heartbeat/"
+curl -fsS -b cookies.txt -X POST -H "X-CSRFToken: $CSRF" -H 'X-Queue-Ticket: <queue_ticket>' "$BASE/leave/"
 ```
 
-The browser restores the Queue Ticket from tab-scoped `sessionStorage` and uses `POST heartbeat` while waiting. The default cadence is 15 seconds plus 0–5 seconds jitter. The page stops waiting heartbeats on admission or leave. It backs off on 429/503 and network errors, and offers a fresh join after `EXPIRED`.
+The browser redirects to login with a local `next` URL when the Django session is missing. It restores the ticket from tab-scoped `sessionStorage` partitioned by user and event, then uses `POST heartbeat` while waiting. Returning via Join from another device also resumes the queue while the session is live. The default cadence is 15 seconds plus 0–5 seconds jitter. The page stops waiting heartbeats on admission or leave. It backs off on 429/503 and network errors, and offers a fresh join after `EXPIRED`.
 
-Queue Tickets, idempotency keys and Admission Tokens are anonymous **bearer credentials** in this design. A holder can use them. Separate tabs or devices may acquire separate sessions. Admission Token signing includes event ID, session ID, lease version and expiry; it does not hide the payload. A future protected endpoint must check the Event flags with `get_event_metadata(slug)` and call `WaitingRoom(metadata["id"]).verify_admission(token)`. Treat `InvalidCredential` as denied and `WaitingRoomUnavailable` as a fail-closed 503. Always enforce separate purchase authorization and transactional inventory rules.
+Queue Tickets and Admission Tokens require the matching logged-in user. Login identity comes from the server's Django session, even if the client sends a user ID. The signed Admission Token contains event ID, user ID, session ID, lease version and expiry. A future protected endpoint must authenticate the Django session, check the Event flags with `get_event_metadata(slug)`, and call `WaitingRoom(metadata["id"], request.user.id).verify_admission(token)`. Treat `InvalidCredential` as denied and `WaitingRoomUnavailable` as a fail-closed 503. Always enforce separate purchase authorization and transactional inventory rules.
 
 ## Local defaults
 
 | Setting | Default |
 | --- | --- |
 | `WAITING_ROOM_REDIS_URL` | `redis://127.0.0.1:56380/2` |
-| `WAITING_ROOM_REDIS_PREFIX` | `eventflow:wr` (application appends `:v2`) |
+| `WAITING_ROOM_REDIS_PREFIX` | `eventflow:wr` (application appends `:v3`) |
 | `WAITING_ROOM_ADMISSION_RATE` | 5 tokens/s |
 | `WAITING_ROOM_BUCKET_CAPACITY` | 10 tokens |
 | `WAITING_ROOM_MAX_ACTIVE_SESSIONS` | 100 |

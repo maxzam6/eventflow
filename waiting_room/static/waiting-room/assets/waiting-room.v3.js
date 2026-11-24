@@ -7,9 +7,10 @@ const elements = Object.fromEntries(
 );
 const slug = new URLSearchParams(location.search).get("event") || "";
 const validEvent = /^[-\w]{1,100}$/.test(slug);
-const storageKey = "eventflow:waiting-room:v1:" + slug;
 const api = "/api/v1/events/" + encodeURIComponent(slug) + "/waiting-room/";
 const defaultDelay = 15;
+let storageKey;
+let csrfToken;
 let saved = {};
 let timer;
 let inFlight = false;
@@ -17,6 +18,32 @@ let inFlight = false;
 function persist(values) {
   saved = { ...saved, ...values };
   sessionStorage.setItem(storageKey, JSON.stringify(saved));
+}
+
+function redirectToLogin() {
+  const query = new URLSearchParams({ next: location.pathname + location.search });
+  location.assign("/accounts/login/?" + query);
+}
+
+async function loadSession() {
+  const response = await fetch("/accounts/session/", {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal: AbortSignal.timeout(9000),
+  });
+  if (response.status === 403) {
+    redirectToLogin();
+    return false;
+  }
+  if (!response.ok) throw new Error("Session check failed");
+  const session = await response.json();
+  const key = "eventflow:waiting-room:v3:" + session.user_id + ":" + slug;
+  if (storageKey !== key) {
+    storageKey = key;
+    saved = JSON.parse(sessionStorage.getItem(key)) || {};
+  }
+  csrfToken = session.csrf_token;
+  return true;
 }
 
 function newKey() {
@@ -61,7 +88,19 @@ async function request(operation) {
   inFlight = true;
   elements.join.disabled = elements.leave.disabled = true;
   try {
-    const headers = {};
+    if (!csrfToken) {
+      const previousKey = storageKey;
+      if (!await loadSession()) return;
+      if (previousKey !== storageKey) operation = "resume";
+    }
+    if (operation === "resume") {
+      if (saved.terminal) {
+        render({ status: saved.terminal });
+        return;
+      }
+      operation = saved.ticket ? "heartbeat" : "join";
+    }
+    const headers = { "X-CSRFToken": csrfToken };
     if (operation === "join") {
       if (!saved.key) persist({ key: newKey() });
       headers["Idempotency-Key"] = saved.key;
@@ -70,6 +109,7 @@ async function request(operation) {
     }
     const response = await fetch(api + operation + "/", {
       method: "POST",
+      credentials: "same-origin",
       headers,
       cache: "no-store",
       signal: AbortSignal.timeout(9000),
@@ -77,6 +117,12 @@ async function request(operation) {
     const data = await response.json().catch(() => ({}));
     if (response.ok) {
       render(data);
+    } else if (response.status === 403 && data.code === "LOGIN_REQUIRED") {
+      redirectToLogin();
+    } else if (response.status === 403) {
+      csrfToken = null;
+      show("正在更新登录状态，稍后重试。", { canLeave: Boolean(saved.ticket) });
+      schedule(() => request(operation));
     } else if (response.status === 404) {
       show("此活动的等候室尚未开放。");
     } else if (response.status === 429 || response.status >= 500) {
@@ -111,14 +157,5 @@ if (!validEvent) {
 } else {
   elements.event.textContent = slug;
   elements.event.hidden = false;
-  try {
-    saved = JSON.parse(sessionStorage.getItem(storageKey)) || {};
-    if (saved.terminal) {
-      render({ status: saved.terminal });
-    } else {
-      request(saved.ticket ? "heartbeat" : "join");
-    }
-  } catch {
-    show("此浏览器无法保存排队状态，请允许站点存储后刷新。");
-  }
+  request("resume");
 }

@@ -19,7 +19,7 @@ from redis.retry import Retry
 
 logger = logging.getLogger("waiting_room")
 SCRIPT = Path(__file__).with_name("dispatch.lua").read_text(encoding="utf-8")
-TOKEN_SALT = "eventflow.waiting-room.admission.v2"
+TOKEN_SALT = "eventflow.waiting-room.admission.v3"
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{43}")
 IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._~-]{22,128}")
 
@@ -39,7 +39,7 @@ class AdmissionClaim:
     expires_at: int
 
 
-def decode_admission(event_id, token):
+def decode_admission(event_id, user_id, token):
     if not token or len(token) > 1024:
         raise InvalidCredential
     try:
@@ -49,6 +49,8 @@ def decode_admission(event_id, token):
     if (
         not isinstance(payload, dict)
         or payload.get("event_id") != event_id
+        or type(payload.get("user_id")) is not int
+        or payload["user_id"] != user_id
         or not isinstance(payload.get("session_id"), str)
         or not SESSION_ID.fullmatch(payload["session_id"])
         or not isinstance(payload.get("lease_id"), str)
@@ -117,9 +119,10 @@ def redis_script(url, timeout):
 
 
 class WaitingRoom:
-    def __init__(self, event_id):
+    def __init__(self, event_id, user_id):
         self.event_id = event_id
-        self.root = f"{settings.WAITING_ROOM_REDIS_PREFIX}:v2:{{event:{event_id}}}"
+        self.user_id = user_id
+        self.root = f"{settings.WAITING_ROOM_REDIS_PREFIX}:v3:{{event:{event_id}}}"
         self.keys = [f"{self.root}:{name}" for name in ("queue", "waiting", "active", "seq", "bucket")]
         self.policy = Policy.configured()
 
@@ -130,7 +133,7 @@ class WaitingRoom:
             result = json.loads(script(
                 keys=self.keys,
                 args=(self.root, operation, session_id, lease_id, request_key, claim_expiry,
-                      *self.policy.redis_args()),
+                      *self.policy.redis_args(), self.user_id),
             ))
         except RedisError as error:
             self._log(operation, started, redis_error=type(error).__name__)
@@ -141,6 +144,8 @@ class WaitingRoom:
                 "expired_waiting_sessions", "expired_active_leases",
             )
         })
+        if result["status"] == "INVALID":
+            raise InvalidCredential
         return result
 
     def _log(self, operation, started, **fields):
@@ -164,31 +169,29 @@ class WaitingRoom:
         return self._run("waiting_heartbeat", ticket)
 
     def heartbeat(self, token):
-        claim = decode_admission(self.event_id, token)
+        claim = decode_admission(self.event_id, self.user_id, token)
         return self._with_claim("heartbeat", claim)
 
     def leave(self, *, ticket=None, token=None):
         if ticket:
             return self._run("leave", ticket)
-        return self._with_claim("leave", decode_admission(self.event_id, token))
+        return self._with_claim("leave", decode_admission(self.event_id, self.user_id, token))
 
     def verify_admission(self, token):
         """Require both a signed claim and a live lease before a protected operation."""
-        claim = decode_admission(self.event_id, token)
+        claim = decode_admission(self.event_id, self.user_id, token)
         self._with_claim("validate", claim)
         return claim
 
     def _with_claim(self, operation, claim):
-        result = self._run(
+        return self._run(
             operation, claim.session_id, claim.lease_id, claim_expiry=claim.expires_at,
         )
-        if result["status"] == "INVALID":
-            raise InvalidCredential
-        return result
 
     def issue_token(self, result):
         return signing.dumps({
             "event_id": self.event_id,
+            "user_id": self.user_id,
             "session_id": result["session_id"],
             "lease_id": result["lease_id"],
             "expires_at": result["expires_at"],

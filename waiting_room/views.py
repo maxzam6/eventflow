@@ -5,6 +5,9 @@ from time import perf_counter
 
 from django.conf import settings
 from django.http import Http404
+from rest_framework.authentication import SessionAuthentication
+from rest_framework.exceptions import NotAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -23,8 +26,8 @@ logger = logging.getLogger("waiting_room")
 
 
 class WaitingRoomView(APIView):
-    authentication_classes = ()
-    permission_classes = ()
+    authentication_classes = (SessionAuthentication,)
+    permission_classes = (IsAuthenticated,)
     renderer_classes = (JSONRenderer,)
 
     def dispatch(self, request, *args, **kwargs):
@@ -47,6 +50,8 @@ class WaitingRoomView(APIView):
         return response
 
     def handle_exception(self, exc):
+        if isinstance(exc, NotAuthenticated):
+            return Response({"code": "LOGIN_REQUIRED"}, status=403)
         if isinstance(exc, EventCacheBusy):
             return self.retry_error("EVENT_CACHE_BUSY", 503)
         if isinstance(exc, EventCacheUnavailable):
@@ -57,12 +62,12 @@ class WaitingRoomView(APIView):
             return Response({"code": "INVALID_CREDENTIAL"}, status=401)
         return super().handle_exception(exc)
 
-    def room(self, slug):
+    def room(self, request, slug):
         event = get_event_metadata(slug)
         if not event or not event["is_published"] or not event["waiting_room_enabled"]:
             raise Http404
         self.event_id = event["id"]
-        return WaitingRoom(self.event_id)
+        return WaitingRoom(self.event_id, request.user.id)
 
     @staticmethod
     def ticket(request):
@@ -107,14 +112,14 @@ class JoinView(WaitingRoomView):
         key = request.headers.get("Idempotency-Key", "")
         if not IDEMPOTENCY_KEY.fullmatch(key):
             return Response({"code": "INVALID_IDEMPOTENCY_KEY"}, status=400)
-        room = self.room(slug)
+        room = self.room(request, slug)
         return self.render_state(room, room.join(key), include_ticket=True)
 
 
 class StatusView(WaitingRoomView):
     def get(self, request, slug):
         ticket = self.ticket(request)
-        room = self.room(slug)
+        room = self.room(request, slug)
         return self.render_state(room, room.status(ticket))
 
 
@@ -125,10 +130,10 @@ class HeartbeatView(WaitingRoomView):
             return Response({"code": "AMBIGUOUS_CREDENTIAL"}, status=400)
         if has_ticket:
             ticket = self.ticket(request)
-            room = self.room(slug)
+            room = self.room(request, slug)
             return self.render_state(room, room.waiting_heartbeat(ticket))
         token = self.admission_token(request)
-        room = self.room(slug)
+        room = self.room(request, slug)
         return self.render_state(room, room.heartbeat(token))
 
 
@@ -138,5 +143,5 @@ class LeaveView(WaitingRoomView):
             ticket, token = self.ticket(request), None
         else:
             ticket, token = None, self.admission_token(request)
-        room = self.room(slug)
+        room = self.room(request, slug)
         return self.render_state(room, room.leave(ticket=ticket, token=token))
