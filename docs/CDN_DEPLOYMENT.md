@@ -20,9 +20,11 @@ API 入口使用每 IP 30 请求/秒、90 burst 和 40 个并发连接，结合�
 
 生产部署使用 `infra/nginx/cloudflare.conf.example` 作为独立站点配置。将 `server_name`、证书和 Django 上游替换为实值，使用生产 WSGI 服务器，禁用 Django DEBUG，配置 `DJANGO_ALLOWED_HOSTS`，并放置共享路由、限流配置及静态文件。本地 Docker profile 内的 `runserver` 只用于验证。生产使用 Cloudflare Full (strict) 和有效源站证书。
 
-本轮浏览器改用 `POST heartbeat`，默认每 15–20 秒续期一次。部署时应更新静态 JS 的缓存路径并清理旧 HTML 缓存，避免浏览器继续使用旧匿名协议。登录页、会话响应和 API 应始终绕过 CDN 缓存。生产默认限流参数保持原值；集成测试用独立 NGINX 容器验证突发、并发连接、伪造头和正常心跳。
+本轮浏览器改用 `POST heartbeat`，默认每 15–20 秒续期一次。部署时应更新静态 JS 的缓存路径并清理旧 HTML 缓存，避免浏览器继续使用旧匿名协议。登录页、会话响应和 API 应始终绕过 CDN 缓存。现有 `/api/` 默认限流参数保持原值；集成测试用独立 NGINX 容器验证突发、并发连接、伪造头和正常心跳。
 
-源站的 Redis 使用 AOF 和 `noeviction`。多个逻辑库共用一个 Redis 实例，容量或故障会影响缓存与准入。写入失败时 Django 返回明确的 503。持久化、恢复和 v2 迁移限制见 [Waiting Room 文档](WAITING_ROOM.md#redis-key-model)。
+源站的 Redis 使用 AOF 和 `noeviction`。多个逻辑库共用一个 Redis 实例，容量或故障会影响缓存与准入。写入失败时 Django 返回明确的 503。持久化、恢复和 v3 迁移限制见 [Waiting Room 文档](WAITING_ROOM.md#redis-key-model)。
+
+登录与注册按客户端 IP 使用两个独立的 `limit_req` 区域。`/accounts/login/` 为 10 请求/分钟、burst 3。`/accounts/signup/` 为 3 请求/分钟、burst 2。GET 和 POST 均计入各自额度，超限返回 429。共享访问日志记录路径、状态和耗时，省略查询参数、请求体和认证请求头。上述阈值仅用于本地验证，生产前需要按 NAT 共享 IP 和可信代理的真实客户端 IP 重新评估。
 
 ## 源站与可信 IP
 
