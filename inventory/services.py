@@ -1,0 +1,77 @@
+import json
+from functools import lru_cache
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from django.conf import settings
+from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
+
+SCRIPT = Path(__file__).with_name("reservations.lua").read_text(encoding="utf-8")
+PREFIX = "eventflow:inventory:v1"
+MAX_QUANTITY = 2**31 - 1
+
+
+class InventoryUnavailable(Exception):
+    pass
+
+
+@lru_cache(maxsize=8)
+def redis_script(url, timeout):
+    client = Redis.from_url(
+        url,
+        socket_timeout=timeout,
+        socket_connect_timeout=timeout,
+        retry=Retry(NoBackoff(), 0),
+    )
+    return client.register_script(SCRIPT)
+
+
+class Inventory:
+    """Atomic Redis operations for one ticket type."""
+
+    def __init__(self, ticket_type_id: int):
+        if type(ticket_type_id) is not int or ticket_type_id < 1:
+            raise ValueError("ticket_type_id must be a positive integer")
+        self.ticket_type_id = ticket_type_id
+        self.root = f"{PREFIX}:{{ticket_type:{ticket_type_id}}}"
+        self.keys = [f"{self.root}:{suffix}" for suffix in ("stock", "reservations", "expiry")]
+        self.keys.append(f"{PREFIX}:requests")
+
+    def _run(self, operation, *args):
+        script = redis_script(settings.INVENTORY_REDIS_URL, settings.INVENTORY_REDIS_TIMEOUT)
+        try:
+            return json.loads(script(keys=self.keys, args=(operation, *args)))
+        except RedisError:
+            raise InventoryUnavailable("Inventory Redis operation failed") from None
+
+    def initialize(self, capacity: int) -> dict:
+        if type(capacity) is not int or not 0 <= capacity <= MAX_QUANTITY:
+            raise ValueError("capacity must be between 0 and 2147483647")
+        return self._run("initialize", capacity)
+
+    def available(self) -> int | None:
+        return self._run("available").get("available")
+
+    def reserve(self, request_id: UUID, *, user_id: int, quantity: int, ttl_ms: int) -> dict:
+        if type(user_id) is not int or user_id < 1:
+            raise ValueError("user_id must be a positive integer")
+        if type(ttl_ms) is not int or not 1 <= ttl_ms <= MAX_QUANTITY:
+            raise ValueError("ttl_ms must be between 1 and 2147483647")
+        return self._run(
+            "reserve", str(UUID(str(request_id))), str(uuid4()), self.ticket_type_id, user_id,
+            quantity if type(quantity) is int and -MAX_QUANTITY <= quantity <= MAX_QUANTITY else "", ttl_ms,
+        )
+
+    def release(self, reservation_id: UUID) -> dict:
+        return self._run("release", str(UUID(str(reservation_id))))
+
+    def expire(self, reservation_id: UUID) -> dict:
+        return self._run("expire", str(UUID(str(reservation_id))))
+
+    def due_reservation_ids(self, *, limit: int = 100) -> list[str]:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        return self._run("due", limit).get("reservation_ids") or []

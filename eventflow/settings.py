@@ -23,6 +23,7 @@ INSTALLED_APPS = [
     "accounts",
     "events",
     "waiting_room",
+    "inventory",
 ]
 
 MIDDLEWARE = [
@@ -127,6 +128,9 @@ WAITING_ROOM_DISPATCH_BATCH_LIMIT = int(os.environ.get("WAITING_ROOM_DISPATCH_BA
 WAITING_ROOM_MAX_WAITING_SESSIONS = int(os.environ.get("WAITING_ROOM_MAX_WAITING_SESSIONS", "10000"))
 WAITING_ROOM_REPLAY_TTL = int(os.environ.get("WAITING_ROOM_REPLAY_TTL", "3600"))
 WAITING_ROOM_RETRY_AFTER = int(os.environ.get("WAITING_ROOM_RETRY_AFTER", "15"))
+
+INVENTORY_REDIS_URL = os.environ.get("INVENTORY_REDIS_URL", "redis://127.0.0.1:56380/4")
+INVENTORY_REDIS_TIMEOUT = float(os.environ.get("INVENTORY_REDIS_TIMEOUT", "1"))
 
 LOGGING = {
     "version": 1,

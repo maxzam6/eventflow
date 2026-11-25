@@ -1,0 +1,111 @@
+-- Run on one Redis instance. All stock and reservation writes stay in this script.
+local stock, reservations, expiry, requests = unpack(KEYS)
+local operation = ARGV[1]
+local max_quantity = 2147483647  -- PostgreSQL PositiveIntegerField
+
+local function reply(status, fields)
+    fields = fields or {}
+    fields.status = status
+    return cjson.encode(fields)
+end
+
+local function redis_ms()
+    local time = redis.call('TIME')
+    return tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+end
+
+local available = tonumber(redis.call('GET', stock))
+if operation == 'initialize' then
+    if available then
+        return reply('ALREADY_INITIALIZED', {available = available})
+    end
+    if redis.call('EXISTS', reservations, expiry) > 0 then
+        return reply('RECOVERY_REQUIRED')
+    end
+    local capacity = tonumber(ARGV[2])
+    if not redis.call('SET', stock, capacity, 'NX') then
+        return reply('RECOVERY_REQUIRED')
+    end
+    return reply('INITIALIZED', {available = capacity})
+end
+
+if not available then
+    return reply('NOT_INITIALIZED')
+end
+
+if operation == 'available' then
+    return reply('READY', {available = available})
+end
+
+if operation == 'reserve' then
+    local request_id, reservation_id, ticket_type_id, user_id = ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+    local quantity, ttl_ms = tonumber(ARGV[6]), tonumber(ARGV[7])
+    if not quantity or quantity < 1 or quantity > max_quantity or quantity ~= math.floor(quantity) then
+        return reply('INVALID_QUANTITY')
+    end
+
+    local previous = redis.call('HGET', requests, request_id)
+    if previous then
+        local request = cjson.decode(previous)
+        if request.ticket_type_id ~= ticket_type_id or request.user_id ~= user_id
+                or request.quantity ~= quantity or request.ttl_ms ~= ttl_ms then
+            return reply('IDEMPOTENCY_CONFLICT')
+        end
+        return request.result
+    end
+
+    local result
+    if available < quantity then
+        result = reply('INSUFFICIENT_STOCK', {available = available})
+    else
+        if redis.call('HEXISTS', reservations, reservation_id) == 1
+                or redis.call('ZSCORE', expiry, reservation_id) then
+            return reply('RESERVATION_ID_COLLISION')
+        end
+        local expires_at = redis_ms() + ttl_ms
+        result = reply('HELD', {
+            reservation_id = reservation_id, quantity = quantity, expires_at_ms = expires_at,
+            available = available - quantity,
+        })
+        redis.call('DECRBY', stock, quantity)
+        redis.call('HSET', reservations, reservation_id, result)
+        redis.call('ZADD', expiry, expires_at, reservation_id)
+    end
+    redis.call('HSET', requests, request_id, cjson.encode({
+        ticket_type_id = ticket_type_id, user_id = user_id, quantity = quantity, ttl_ms = ttl_ms,
+        result = result,
+    }))
+    return result
+end
+
+if operation == 'due' then
+    return reply('READY', {
+        reservation_ids = redis.call('ZRANGEBYSCORE', expiry, '-inf', redis_ms(), 'LIMIT', 0, ARGV[2]),
+    })
+end
+
+if operation ~= 'release' and operation ~= 'expire' then
+    return redis.error_reply('ERR Unknown inventory operation')
+end
+
+local reservation_id = ARGV[2]
+local stored = redis.call('HGET', reservations, reservation_id)
+if not stored then
+    return reply('NOT_FOUND')
+end
+local reservation = cjson.decode(stored)
+if reservation.status ~= 'HELD' then
+    return stored
+end
+if operation == 'expire' and reservation.expires_at_ms > redis_ms() then
+    return reply('NOT_DUE')
+end
+-- Verify the expiry index can be read before writing any state.
+redis.call('ZSCORE', expiry, reservation_id)
+reservation.status = operation == 'expire' and 'EXPIRED' or 'RELEASED'
+reservation.available = available + reservation.quantity
+local result = cjson.encode(reservation)
+redis.call('INCRBY', stock, reservation.quantity)
+redis.call('HSET', reservations, reservation_id, result)
+redis.call('ZREM', expiry, reservation_id)
+return result
