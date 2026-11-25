@@ -5,7 +5,7 @@ local claim_expiry = tonumber(ARGV[6])
 local capacity, rate, max_active = tonumber(ARGV[7]), tonumber(ARGV[8]), tonumber(ARGV[9])
 local idle_ttl, max_wait, lease_ttl = tonumber(ARGV[10]), tonumber(ARGV[11]), tonumber(ARGV[12])
 local batch, replay_ttl, max_waiting = tonumber(ARGV[13]), tonumber(ARGV[14]), tonumber(ARGV[15])
-local user_id = ARGV[16]
+local max_active_duration, user_id = tonumber(ARGV[16]), ARGV[17]
 
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
@@ -25,7 +25,7 @@ end
 
 local function load(id)
     return redis.call('HMGET', session_key(id), 'state', 'expires_at', 'lease', 'idem', 'max_wait_until',
-        'user_id')
+        'user_id', 'max_active_until')
 end
 
 local function keep(id, digest, owner, deadline)
@@ -90,8 +90,9 @@ local function expired(record, id)
         local score = tonumber(redis.call('ZSCORE', waiting, id))
         return not maximum or maximum <= now or not score or score <= now
     end
+    local maximum = tonumber(record[7])
     local score = tonumber(redis.call('ZSCORE', active, id))
-    return not score or score <= now
+    return (maximum and maximum <= now) or not score or score <= now
 end
 
 local function live_session(record, id)
@@ -117,11 +118,13 @@ local function dispatch()
             if record[1] ~= 'WAITING' or expired(record, id) then
                 expire(id, record, 'WAITING')
             else
-                local deadline = now + lease_ttl
+                local maximum = now + max_active_duration
+                local deadline = math.min(now + lease_ttl, maximum)
                 redis.call('ZREM', queue, id)
                 redis.call('ZREM', waiting, id)
                 redis.call('ZADD', active, deadline, id)
-                redis.call('HSET', session_key(id), 'state', 'ADMITTED', 'expires_at', deadline)
+                redis.call('HSET', session_key(id), 'state', 'ADMITTED', 'expires_at', deadline,
+                    'max_active_until', maximum)
                 keep(id, record[4], record[6], deadline)
                 admitted_count = admitted_count + 1
                 tokens = tokens - 1
@@ -225,21 +228,26 @@ if state and record[6] ~= user_id then
 end
 local signed = operation == 'heartbeat' or operation == 'validate' or
     (operation == 'leave' and lease_id ~= '')
-if signed and (record[3] ~= lease_id or claim_expiry <= now
+if signed and (record[3] ~= lease_id
         or (state ~= 'ADMITTED' and not (operation == 'leave' and state == 'LEFT'))) then
     return reply('INVALID')
 end
 if not state then
     return reply('EXPIRED', session_id)
 end
-if state == 'EXPIRED' or state == 'LEFT' then
-    return reply(state, session_id, deadline)
-end
-if expired(record, session_id) or (state == 'WAITING' and not redis.call('ZSCORE', queue, session_id)) then
+-- An authentic but expired token can trigger cleanup of its expired lease, then is rejected.
+if (state == 'WAITING' or state == 'ADMITTED')
+        and (expired(record, session_id) or (state == 'WAITING' and not redis.call('ZSCORE', queue, session_id))) then
     if operation ~= 'validate' then
         expire(session_id, record, state)
     end
     return reply(signed and 'INVALID' or 'EXPIRED', session_id, deadline)
+end
+if signed and claim_expiry <= now then
+    return reply('INVALID')
+end
+if state == 'EXPIRED' or state == 'LEFT' then
+    return reply(state, session_id, deadline)
 end
 if operation == 'leave' then
     finish(session_id, 'LEFT', record)
@@ -259,9 +267,14 @@ if operation == 'waiting_heartbeat' and state == 'WAITING' then
     return read_state(session_id)
 end
 if operation == 'heartbeat' and claim_expiry == deadline then
-    deadline = math.max(deadline, now + lease_ttl)
-    redis.call('ZADD', active, deadline, session_id)
-    redis.call('HSET', session_key(session_id), 'expires_at', deadline)
-    keep(session_id, record[4], record[6], deadline)
+    -- Pre-upgrade v3 leases keep their current deadline as a non-renewable bound.
+    local maximum = tonumber(record[7]) or deadline
+    local new_deadline = math.min(math.max(deadline, now + lease_ttl), maximum)
+    if new_deadline ~= deadline then
+        deadline = new_deadline
+        redis.call('ZADD', active, deadline, session_id)
+        redis.call('HSET', session_key(session_id), 'expires_at', deadline)
+        keep(session_id, record[4], record[6], deadline)
+    end
 end
 return reply(state, session_id, deadline, record[3])

@@ -454,6 +454,134 @@ def test_expired_active_lease_releases_slot(redis_db, settings, event):
         room.verify_admission(room.issue_token(admitted))
 
 
+def test_initial_active_lease_is_capped_at_admission(redis_db, settings, event):
+    settings.WAITING_ROOM_MAX_ACTIVE_DURATION = 5
+    settings.WAITING_ROOM_ACTIVE_LEASE_TTL = 20
+    room = services.WaitingRoom(event.pk, 1)
+    before = redis_ms(redis_db)
+    admitted = room.join(uuid4().hex)
+    after = redis_ms(redis_db)
+    ticket = admitted["session_id"]
+    maximum = int(redis_db.hget(session_key(room, ticket), "max_active_until"))
+    assert before + 5_000 <= maximum <= after + 5_000
+    assert admitted["expires_at"] == maximum
+    assert redis_db.zscore(room.keys[2], ticket) == maximum
+    assert room.verify_admission(room.issue_token(admitted)).expires_at == maximum
+
+
+def test_active_heartbeat_extends_idle_lease_but_never_changes_maximum(redis_db, settings, event):
+    settings.WAITING_ROOM_MAX_ACTIVE_DURATION = 15
+    settings.WAITING_ROOM_ACTIVE_LEASE_TTL = 5
+    room = services.WaitingRoom(event.pk, 1)
+    admitted = room.join(uuid4().hex)
+    ticket = admitted["session_id"]
+    key = session_key(room, ticket)
+    maximum = int(redis_db.hget(key, "max_active_until"))
+
+    settings.WAITING_ROOM_ACTIVE_LEASE_TTL = 10
+    room = services.WaitingRoom(event.pk, 1)
+    extended = room.heartbeat(room.issue_token(admitted))
+    assert admitted["expires_at"] < extended["expires_at"] < maximum
+    assert redis_db.zscore(room.keys[2], ticket) == extended["expires_at"]
+    assert int(redis_db.hget(key, "max_active_until")) == maximum
+
+    settings.WAITING_ROOM_MAX_ACTIVE_DURATION = 1
+    settings.WAITING_ROOM_ACTIVE_LEASE_TTL = 60
+    room = services.WaitingRoom(event.pk, 1)
+    assert room.heartbeat(room.issue_token(admitted))["expires_at"] == extended["expires_at"]
+    for _ in range(3):
+        extended = room.heartbeat(room.issue_token(extended))
+        assert extended["expires_at"] == maximum
+        assert redis_db.zscore(room.keys[2], ticket) == maximum
+        assert int(redis_db.hget(key, "max_active_until")) == maximum
+
+
+def test_absolute_active_expiry_cleans_slot_and_allows_fresh_join(redis_db, settings, event):
+    settings.WAITING_ROOM_MAX_ACTIVE_DURATION = 2
+    settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 1
+    owner = services.WaitingRoom(event.pk, 1)
+    next_buyer = services.WaitingRoom(event.pk, 2)
+    first_key = uuid4().hex
+    admitted = owner.join(first_key)
+    ticket = admitted["session_id"]
+    token = owner.issue_token(admitted)
+    queued = next_buyer.join(uuid4().hex)
+    assert queued["status"] == "WAITING"
+    assert redis_db.hget(session_key(next_buyer, queued["session_id"]), "max_active_until") is None
+
+    eventually(lambda: redis_ms(redis_db) >= admitted["expires_at"])
+    with pytest.raises(services.InvalidCredential):
+        owner.verify_admission(token)
+    assert redis_db.zscore(owner.keys[2], ticket) == admitted["expires_at"]
+    assert owner.status(ticket)["status"] == "EXPIRED"
+    with pytest.raises(services.InvalidCredential):
+        owner.heartbeat(token)
+    assert redis_db.zscore(owner.keys[2], ticket) is None
+    assert redis_db.get(f"{owner.root}:user:1") is None
+    assert redis_db.hget(session_key(owner, ticket), "state") == "EXPIRED"
+
+    granted = next_buyer.waiting_heartbeat(queued["session_id"])
+    assert granted["status"] == "ADMITTED"
+    maximum = redis_db.hget(session_key(next_buyer, queued["session_id"]), "max_active_until")
+    assert int(maximum) == granted["expires_at"]
+    assert owner.join(first_key)["status"] == "EXPIRED"
+    rejoined = owner.join(uuid4().hex)
+    assert rejoined["status"] == "WAITING"
+    assert rejoined["session_id"] != ticket
+    with pytest.raises(services.InvalidCredential):
+        owner.heartbeat(token)
+    assert redis_db.get(f"{owner.root}:user:1") == rejoined["session_id"]
+
+
+def test_late_active_heartbeats_and_pruning_are_atomic(redis_db, settings, event, monkeypatch):
+    settings.WAITING_ROOM_MAX_ACTIVE_DURATION = 2
+    settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 2
+    owner = services.WaitingRoom(event.pk, 1)
+    admitted = owner.join(uuid4().hex)
+    token = owner.issue_token(admitted)
+    settings.WAITING_ROOM_MAX_ACTIVE_DURATION = 60
+    other = services.WaitingRoom(event.pk, 2)
+    other_admitted = other.join(uuid4().hex)
+    next_buyer = services.WaitingRoom(event.pk, 3)
+    queued = next_buyer.join(uuid4().hex)
+    assert queued["status"] == "WAITING"
+
+    def race(operation):
+        if operation == "prune":
+            return next_buyer.waiting_heartbeat(queued["session_id"])["status"]
+        with pytest.raises(services.InvalidCredential):
+            owner.heartbeat(token)
+        return "INVALID"
+
+    eventually(lambda: redis_ms(redis_db) >= admitted["expires_at"])
+    assert parallel_calls(
+        monkeypatch, settings.WAITING_ROOM_REDIS_URL, ["heartbeat", "prune", "heartbeat"], race,
+    ) == ["INVALID", "ADMITTED", "INVALID"]
+    assert redis_db.hget(session_key(owner, admitted["session_id"]), "state") == "EXPIRED"
+    assert redis_db.get(f"{owner.root}:user:1") is None
+    assert set(redis_db.zrange(owner.keys[2], 0, -1)) == {
+        other_admitted["session_id"], queued["session_id"],
+    }
+    assert other.verify_admission(other.issue_token(other_admitted)).expires_at == other_admitted["expires_at"]
+
+
+def test_legacy_v3_active_lease_keeps_its_existing_deadline(redis_db, settings, event):
+    room = services.WaitingRoom(event.pk, 1)
+    admitted = room.join(uuid4().hex)
+    ticket = admitted["session_id"]
+    key = session_key(room, ticket)
+    # Pre-upgrade v3 records have no maximum or original admission timestamp.
+    redis_db.hdel(key, "max_active_until")
+
+    settings.WAITING_ROOM_ACTIVE_LEASE_TTL = 60
+    room = services.WaitingRoom(event.pk, 1)
+    token = room.issue_token(admitted)
+    assert room.verify_admission(token).expires_at == admitted["expires_at"]
+    assert room.heartbeat(token)["expires_at"] == admitted["expires_at"]
+    assert redis_db.zscore(room.keys[2], ticket) == admitted["expires_at"]
+    assert redis_db.hget(key, "max_active_until") is None
+
+
 def test_bounded_pruning_does_not_block_expired_head(redis_db, settings, event):
     settings.WAITING_ROOM_MAX_ACTIVE_SESSIONS = 1
     settings.WAITING_ROOM_WAITING_IDLE_TTL = 1

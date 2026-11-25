@@ -70,6 +70,7 @@ class Policy:
     idle_ttl_ms: int
     max_wait_ms: int
     lease_ttl_ms: int
+    max_active_duration_ms: int
     batch: int
     replay_ttl_ms: int
     max_waiting: int
@@ -83,6 +84,7 @@ class Policy:
             idle_ttl_ms=settings.WAITING_ROOM_WAITING_IDLE_TTL * 1000,
             max_wait_ms=settings.WAITING_ROOM_MAX_WAITING_DURATION * 1000,
             lease_ttl_ms=settings.WAITING_ROOM_ACTIVE_LEASE_TTL * 1000,
+            max_active_duration_ms=settings.WAITING_ROOM_MAX_ACTIVE_DURATION * 1000,
             batch=settings.WAITING_ROOM_DISPATCH_BATCH_LIMIT,
             replay_ttl_ms=settings.WAITING_ROOM_REPLAY_TTL * 1000,
             max_waiting=settings.WAITING_ROOM_MAX_WAITING_SESSIONS,
@@ -92,7 +94,7 @@ class Policy:
             or not 0 < policy.rate
             or min(
                 policy.capacity, policy.max_active, policy.idle_ttl_ms, policy.max_wait_ms,
-                policy.lease_ttl_ms, policy.replay_ttl_ms, policy.max_waiting,
+                policy.lease_ttl_ms, policy.max_active_duration_ms, policy.replay_ttl_ms, policy.max_waiting,
             ) < 1
             or not 1 <= policy.batch <= 1000
         ):
@@ -103,6 +105,7 @@ class Policy:
         return (
             self.capacity, self.rate, self.max_active, self.idle_ttl_ms, self.max_wait_ms,
             self.lease_ttl_ms, self.batch, self.replay_ttl_ms, self.max_waiting,
+            self.max_active_duration_ms,
         )
 
 
