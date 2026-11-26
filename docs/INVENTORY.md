@@ -1,29 +1,53 @@
 # Inventory reservations
 
-`TicketType.capacity` is the configured total for a ticket type. PostgreSQL has no live available count. `Reservation` is the durable schema, with a UUID primary key that can receive the Redis reservation ID and a globally unique UUID request ID. This stage exposes the Redis engine and the PostgreSQL schema. The caller that writes the durable record and coordinates failures across the two stores is a later integration.
+PostgreSQL stores configured ticket capacity, the durable reservation ledger, original request outcomes, and initialization jobs. Redis holds the live available quantity. The same reservation UUID identifies a hold in both stores.
 
 ## Redis keys
 
-The local engine uses `INVENTORY_REDIS_URL` (default `redis://127.0.0.1:56380/4`) and `INVENTORY_REDIS_TIMEOUT` (default 1 second). Compose uses DB 4 on the existing Redis server.
+The engine uses `INVENTORY_REDIS_URL` (default `redis://127.0.0.1:56380/4`) and `INVENTORY_REDIS_TIMEOUT` (default 1 second). Compose uses DB 4 on the existing Redis server.
 
 | Key | Type | Data |
 | --- | --- | --- |
 | `eventflow:inventory:v1:{ticket_type:<id>}:stock` | String | Available quantity. Its presence marks an initialized ticket type. |
 | `eventflow:inventory:v1:{ticket_type:<id>}:reservations` | Hash | Reservation UUID to its current state, quantity and Redis deadline. |
-| `eventflow:inventory:v1:{ticket_type:<id>}:expiry` | Sorted set | Active reservation UUIDs scored by deadline in Redis epoch milliseconds. |
-| `eventflow:inventory:v1:requests` | Hash | Request UUID to its input parameters and original reserve result. |
+| `eventflow:inventory:v1:{ticket_type:<id>}:expiry` | Sorted set | Held reservations scored by deadline in Redis epoch milliseconds. |
+| `eventflow:inventory:v1:requests` | Hash | Global request UUID to its input fingerprint and original reserve result. |
+| `eventflow:inventory:v1:maintenance` | String | Present while the Lua engine is closed for recovery. |
 
-All keys must be on one Redis instance for Lua to enforce global request IDs alongside per-ticket stock. The global request index and terminal reservations are retained for replay in this stage. These records grow until a retention policy is defined.
+The global request index and ticket keys share one Redis instance. Original request outcomes and terminal reservations are retained for replay and recovery. Their storage grows until a retention policy is defined.
 
-## Engine operations
+## Durable reservation service
 
-- `Inventory.reserve(request_id, user_id=..., quantity=..., ttl_ms=...)` validates a positive whole quantity. In one Lua call it checks the request ID and stock, claims the UUID proposed by the caller library, decrements stock, creates the hold and indexes its deadline from Redis TIME. It preserves the original `HELD` or `INSUFFICIENT_STOCK` result for an identical request. Changing the user, ticket type, quantity or TTL for the same request ID returns `IDEMPOTENCY_CONFLICT`. A replayed `HELD` describes the original outcome even after the reservation becomes terminal.
-- `Inventory.release(reservation_id)` restores stock and removes the expiry index entry only for a `HELD` reservation. Repeated calls return the stored terminal state.
-- `Inventory.expire(reservation_id)` performs the same atomic stock restoration with an `EXPIRED` result once Redis TIME reaches the deadline. Before that it returns `NOT_DUE`. `Inventory.due_reservation_ids(limit=...)` lists a bounded batch for a caller to process explicitly. Stock returns when a caller releases or expires the hold.
-- A missing stock key fails closed. Redis errors raise `InventoryUnavailable`. The engine is intended for trusted callers. A future purchase entry point owns authorization and sale eligibility.
+Use `inventory.reservation_service.reserve_inventory(...)` from outside an existing database transaction. It commits a `PENDING` request to PostgreSQL, takes a row lock for that request, calls the Lua engine, and commits the original outcome. A successful hold and its confirmed request are committed together. `HELD` and `INSUFFICIENT_STOCK` replay their original result. Changing the user, ticket type, quantity, or TTL for the same global request UUID returns `IDEMPOTENCY_CONFLICT`.
 
-## Initialization and recovery
+A Redis timeout or a failed final database commit leaves the outcome unconfirmed. Retry with the same request UUID and arguments. If Redis retained its original result, the retry records that result without deducting again. After a Redis rebuild, a still-PENDING request is eligible for processing because PostgreSQL never confirmed an outcome. It may then receive a different reservation ID or result. A replayed `HELD` describes the original outcome even after the reservation becomes terminal.
 
-Creating or enabling a `TicketType` through Django model save schedules initialization after the database commit. The callback reads the committed capacity. Repeated initialization preserves live stock, even if the configured capacity changes. A committed capacity edit requires an explicit reconciliation to change Redis stock. Bulk writes bypass model signals. The explicit `initialize_ticket_type(ticket_type_id)` entry point can retry bootstrap for an inventory known to be new.
+Use `release_reservation(id)` and `expire_reservation(id)` for durable state transitions. PostgreSQL and Redis recognize `HELD`, `RELEASED`, `EXPIRED`, and `CONSUMED`. The last three are terminal. Only `HELD` can restore stock. Expiry uses Redis TIME and restores stock once. `Inventory.due_reservation_ids(limit=...)` lists a bounded batch for a caller to process explicitly. A future caller owns authorization and sale eligibility. Consumption remains a model state in this stage.
 
-If the stock key is missing while Redis holds or an expiry index remain, initialization returns `RECOVERY_REQUIRED`. The Django initializer also refuses bootstrap when stock is missing and durable reservations exist. After Redis data loss, pause inventory writers before calling `prepare_rebuild(ticket_type_id)` to read the configured capacity and persisted reservations. It only reads PostgreSQL. Applying a rebuilt stock balance, expiry index and original request outcomes requires a separate recovery operation. Confirm that the durable records are complete before using them to restore stock.
+The raw Lua engine is an internal Redis primitive. Use the durable entry points for application writes. Direct Redis or database edits bypass coordination and must be suspended during recovery. If Redis acknowledges a change that PostgreSQL fails to record, retry the original operation. Recovery refuses a negative balance caused by inconsistent durable records.
+
+## Initialization worker
+
+Creating or enabling a ticket type through Django model save records an initialization job in the same transaction. The commit callback publishes a Celery task. The worker uses the committed capacity and retains any existing stock. A missed publish or interrupted task remains visible to the periodic scan. The job stores each attempt and its next retry time. Redis failures retry up to five attempts with minimum delays of 5, 10, 20, and 40 seconds. Beat scans every 15 seconds, so an attempt can occur after its minimum delay.
+
+Run the existing worker and one Beat process in separate terminals with the application environment:
+
+```bash
+uv run --locked celery -A eventflow worker --loglevel=INFO
+uv run --locked celery -A eventflow beat --loglevel=INFO
+```
+
+Previously initialized tickets, tickets with durable reservations or confirmed requests, and tickets with surviving Redis inventory fragments require recovery if their stock key is missing. A `RECOVERY_REQUIRED` job waits for operator recovery. A `FAILED` job exhausted its attempts and requires investigation. Bulk ticket writes bypass the model's job creation. The migration queues existing ticket types and treats them as having possible Redis history.
+
+## Recovery
+
+Deploy the new code and migration, then drain Stage 4A writers and suspend any direct database or Redis edits. Confirm that PostgreSQL contains the authoritative reservation ledger for the namespace. Stage 4A could accept holds without recording them. The command detects surviving unjournaled Redis history and refuses to replace it. If that history was already lost, reconcile it from independent records before confirming recovery.
+
+```bash
+uv run --locked python manage.py rebuild_inventory --check
+uv run --locked python manage.py rebuild_inventory --confirm
+```
+
+Both modes take an exclusive PostgreSQL advisory lock. If writers are still active, lock acquisition fails and the command can be rerun when those transactions drain. `--check` prints a read-only plan. `--confirm` commits a durable pause and sets the Redis maintenance key. The command uses Redis TIME, subtracts unexpired `HELD` and all `CONSUMED` quantities from capacity, and changes expired holds to `EXPIRED` in PostgreSQL. It rebuilds per-ticket keys and the global original-result index for both confirmed outcomes. PENDING requests remain in PostgreSQL and can be retried by UUID after reopening.
+
+The command compares each rebuilt stock count, reservation hash, expiry index and request index against the plan before reopening writes. If a hold crosses its deadline during verification, the command keeps the pause and reports that a fresh run is needed. A failed rebuild leaves the committed pause in PostgreSQL. Correct the reported issue and rerun `--check` and `--confirm`. The exclusive session lock requires a direct PostgreSQL connection or session pooling.

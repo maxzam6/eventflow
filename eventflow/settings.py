@@ -111,6 +111,12 @@ TIME_ZONE = "UTC"
 
 CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_TASK_IGNORE_RESULT = True
+CELERY_BEAT_SCHEDULE = {
+    "scan-inventory-initializations": {
+        "task": "inventory.tasks.scan_inventory_initializations",
+        "schedule": 15.0,
+    },
+}
 
 WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")
 WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr").removesuffix(":v3").removesuffix(":v2").removesuffix(":v1")

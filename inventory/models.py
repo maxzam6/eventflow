@@ -1,7 +1,8 @@
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import models
+from django.db import models, router
+from django.utils import timezone
 
 
 class TicketType(models.Model):
@@ -16,6 +17,13 @@ class TicketType(models.Model):
             models.CheckConstraint(condition=models.Q(price__gte=0), name="ticket_type_price_nonnegative"),
         ]
 
+    def save(self, *args, using=None, **kwargs):
+        from .coordination import inventory_transaction
+
+        using = using or router.db_for_write(type(self), instance=self)
+        with inventory_transaction(using=using, require_open=False):
+            return super().save(*args, using=using, **kwargs)
+
     def __str__(self):
         return self.name
 
@@ -25,6 +33,7 @@ class Reservation(models.Model):
         HELD = "HELD", "Held"
         RELEASED = "RELEASED", "Released"
         EXPIRED = "EXPIRED", "Expired"
+        CONSUMED = "CONSUMED", "Consumed"
 
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="reservations")
@@ -39,10 +48,72 @@ class Reservation(models.Model):
         constraints = [
             models.CheckConstraint(condition=models.Q(quantity__gt=0), name="reservation_quantity_positive"),
             models.CheckConstraint(
-                condition=models.Q(status__in=["HELD", "RELEASED", "EXPIRED"]),
+                condition=models.Q(status__in=["HELD", "RELEASED", "EXPIRED", "CONSUMED"]),
                 name="reservation_status_valid",
             ),
         ]
         indexes = [
             models.Index(fields=["ticket_type", "status", "expires_at"], name="reservation_ticket_expiry_idx"),
+        ]
+
+
+class InventoryRequest(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        HELD = "HELD", "Held"
+        INSUFFICIENT_STOCK = "INSUFFICIENT_STOCK", "Insufficient stock"
+
+    request_id = models.UUIDField(primary_key=True)
+    ticket_type = models.ForeignKey(TicketType, on_delete=models.PROTECT)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    quantity = models.PositiveIntegerField()
+    ttl_ms = models.PositiveIntegerField()
+    status = models.CharField(max_length=18, choices=Status, default=Status.PENDING)
+    result = models.JSONField(null=True, default=None)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(quantity__gt=0, ttl_ms__gt=0),
+                name="inventory_request_positive_inputs",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(status="PENDING", result__isnull=True)
+                    | models.Q(status__in=["HELD", "INSUFFICIENT_STOCK"], result__isnull=False)
+                ),
+                name="inventory_request_status_result",
+            ),
+        ]
+
+
+class InventoryInitialization(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        SUCCEEDED = "SUCCEEDED", "Succeeded"
+        FAILED = "FAILED", "Failed"
+        RECOVERY_REQUIRED = "RECOVERY_REQUIRED", "Recovery required"
+
+    ticket_type = models.OneToOneField(TicketType, on_delete=models.CASCADE, primary_key=True)
+    status = models.CharField(max_length=17, choices=Status, default=Status.PENDING)
+    attempt_count = models.PositiveIntegerField(default=0)
+    next_retry_at = models.DateTimeField(default=timezone.now)
+    last_error = models.CharField(max_length=100, blank=True)
+    initialized_at = models.DateTimeField(null=True, default=None)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["status", "next_retry_at"], name="inventory_init_pending_idx"),
+        ]
+
+
+class InventoryControl(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    writes_paused = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name="inventory_control_singleton"),
         ]

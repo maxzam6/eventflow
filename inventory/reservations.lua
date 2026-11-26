@@ -1,5 +1,5 @@
 -- Run on one Redis instance. All stock and reservation writes stay in this script.
-local stock, reservations, expiry, requests = unpack(KEYS)
+local stock, reservations, expiry, requests, maintenance = unpack(KEYS)
 local operation = ARGV[1]
 local max_quantity = 2147483647  -- PostgreSQL PositiveIntegerField
 
@@ -12,6 +12,10 @@ end
 local function redis_ms()
     local time = redis.call('TIME')
     return tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+end
+
+if redis.call('EXISTS', maintenance) == 1 then
+    return reply('MAINTENANCE')
 end
 
 local available = tonumber(redis.call('GET', stock))
@@ -94,6 +98,7 @@ if not stored then
     return reply('NOT_FOUND')
 end
 local reservation = cjson.decode(stored)
+-- RELEASED, EXPIRED and CONSUMED are terminal. Only a HELD hold restores stock.
 if reservation.status ~= 'HELD' then
     return stored
 end

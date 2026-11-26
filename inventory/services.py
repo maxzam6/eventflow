@@ -9,6 +9,8 @@ from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 from redis.retry import Retry
 
+from .coordination import InventoryPaused
+
 SCRIPT = Path(__file__).with_name("reservations.lua").read_text(encoding="utf-8")
 PREFIX = "eventflow:inventory:v1"
 MAX_QUANTITY = 2**31 - 1
@@ -18,15 +20,19 @@ class InventoryUnavailable(Exception):
     pass
 
 
-@lru_cache(maxsize=8)
-def redis_script(url, timeout):
-    client = Redis.from_url(
+def redis_client(url, timeout, *, decode_responses=False):
+    return Redis.from_url(
         url,
         socket_timeout=timeout,
         socket_connect_timeout=timeout,
         retry=Retry(NoBackoff(), 0),
+        decode_responses=decode_responses,
     )
-    return client.register_script(SCRIPT)
+
+
+@lru_cache(maxsize=8)
+def redis_script(url, timeout):
+    return redis_client(url, timeout).register_script(SCRIPT)
 
 
 class Inventory:
@@ -38,14 +44,17 @@ class Inventory:
         self.ticket_type_id = ticket_type_id
         self.root = f"{PREFIX}:{{ticket_type:{ticket_type_id}}}"
         self.keys = [f"{self.root}:{suffix}" for suffix in ("stock", "reservations", "expiry")]
-        self.keys.append(f"{PREFIX}:requests")
+        self.keys.extend((f"{PREFIX}:requests", f"{PREFIX}:maintenance"))
 
     def _run(self, operation, *args):
         script = redis_script(settings.INVENTORY_REDIS_URL, settings.INVENTORY_REDIS_TIMEOUT)
         try:
-            return json.loads(script(keys=self.keys, args=(operation, *args)))
+            result = json.loads(script(keys=self.keys, args=(operation, *args)))
         except RedisError:
             raise InventoryUnavailable("Inventory Redis operation failed") from None
+        if result["status"] == "MAINTENANCE":
+            raise InventoryPaused("Inventory Redis writes are paused for recovery")
+        return result
 
     def initialize(self, capacity: int) -> dict:
         if type(capacity) is not int or not 0 <= capacity <= MAX_QUANTITY:
