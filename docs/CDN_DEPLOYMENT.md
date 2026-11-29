@@ -26,6 +26,10 @@ API 入口使用每 IP 30 请求/秒、90 burst 和 40 个并发连接，结合�
 
 登录与注册按客户端 IP 使用两个独立的 `limit_req` 区域。`/accounts/login/` 为 10 请求/分钟、burst 3。`/accounts/signup/` 为 3 请求/分钟、burst 2。GET 和 POST 均计入各自额度，超限返回 429。共享访问日志记录路径、状态和耗时，省略查询参数、请求体和认证请求头。上述阈值仅用于本地验证，生产前需要按 NAT 共享 IP 和可信代理的真实客户端 IP 重新评估。
 
+## PostgreSQL 连接池
+
+购买请求协调和库存恢复的 advisory lock 依赖同一个 PostgreSQL 后端会话。部署时使用直连 PostgreSQL，或将这些连接指向 PgBouncer 的 `pool_mode = session`。PgBouncer Transaction Pooling 不受支持，Django 的 autocommit 检查无法识别池化模式。 [库存连接要求](INVENTORY.md#postgresql-connection-pooling) · [PgBouncer 连接池模式](https://www.pgbouncer.org/features.html)
+
 ## 源站与可信 IP
 
 1. 在源站的防火墙或安全组中仅允许 Cloudflare 官方 IPv4 和 IPv6 段访问公开 HTTPS 端口。管理入口按独立规则接入。检查暴露的 IPv4、IPv6 和 DNS 记录都无法绕过边缘。可进一步评估 Authenticated Origin Pulls。

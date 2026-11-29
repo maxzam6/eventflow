@@ -286,6 +286,61 @@ def test_concurrent_purchase_uses_one_admission(sale, same_key):
     assert services.Inventory(ticket.pk).available() == 5
 
 
+def test_admission_verified_before_lease_expiry_allows_one_request(sale, redis_stores, monkeypatch):
+    event, ticket, buyer = sale
+    room, admitted, token = admit(event, buyer)
+    session_id = admitted["session_id"]
+    request_ids = [uuid4(), uuid4()]
+    real_verify = WaitingRoom.verify_admission
+
+    def expire_lease():
+        deadline = redis_ms(redis_stores) - 1
+        with redis_stores.pipeline() as pipe:
+            pipe.hset(f"{room.root}:session:{session_id}", "expires_at", deadline)
+            pipe.zadd(room.keys[2], {session_id: deadline})
+            pipe.execute()
+
+    # Both calls must pass the real verifier before Redis marks the lease expired.
+    verified = Barrier(len(request_ids), action=expire_lease, timeout=10)
+
+    def verify_then_expire(self, presented_token):
+        assert not connection.in_atomic_block
+        claim = real_verify(self, presented_token)
+        assert claim.expires_at == admitted["expires_at"]
+        assert not InventoryRequest.objects.filter(pk__in=request_ids).exists()
+        verified.wait()
+        return claim
+
+    def contender(request_id):
+        try:
+            response = buy(buyer_client(buyer), event, ticket, request_id, token=token)
+            return response.status_code, response.json()
+        finally:
+            connections.close_all()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WaitingRoom, "verify_admission", verify_then_expire)
+        with ThreadPoolExecutor(max_workers=len(request_ids)) as executor:
+            results = list(executor.map(contender, request_ids))
+
+    assert sorted(status for status, _ in results) == [201, 409]
+    held = next(body for status, body in results if status == 201)
+    assert next(body for status, body in results if status == 409) == {"code": "ADMISSION_ALREADY_USED"}
+    record = InventoryRequest.objects.get()
+    assert str(record.pk) == held["request_id"]
+    assert record.admission_session_id == session_id
+    assert record.admission_expires_at == datetime.fromtimestamp(admitted["expires_at"] / 1000, UTC)
+    assert str(record.reservation.pk) == held["reservation_id"]
+
+    client = buyer_client(buyer)
+    late = buy(client, event, ticket, uuid4(), token=token)
+    assert late.status_code == 401
+    assert late.json() == {"code": "INVALID_CREDENTIAL"}
+    assert buy(client, event, ticket, record.pk).json() == held
+    assert InventoryRequest.objects.count() == Reservation.objects.count() == 1
+    assert services.Inventory(ticket.pk).available() == 5
+
+
 @pytest.mark.parametrize("pending", [False, True])
 def test_retry_after_token_expires(sale, redis_stores, monkeypatch, pending):
     event, ticket, buyer = sale
@@ -393,21 +448,23 @@ def test_retry_after_process_interrupt_with_autocommit_during_redis(sale, monkey
     request_id = uuid4()
     reserve = services.Inventory.reserve
 
+    def inspect_from_another_connection():
+        try:
+            status = InventoryRequest.objects.get(pk=request_id).status
+            try:
+                with recovery_lock():
+                    return status, True
+            except InventoryPaused:
+                return status, False
+        finally:
+            connections.close_all()
+
     def interrupt(self, *args, **kwargs):
         assert connection.get_autocommit()
         assert not connection.in_atomic_block
-
-        def inspect_from_another_connection():
-            try:
-                assert InventoryRequest.objects.get(pk=request_id).status == "PENDING"
-                with pytest.raises(InventoryPaused):
-                    with recovery_lock():
-                        pytest.fail("Recovery obtained the lock while Redis coordination was in progress")
-            finally:
-                connections.close_all()
-
         with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(inspect_from_another_connection).result(timeout=5)
+            observed = executor.submit(inspect_from_another_connection).result(timeout=5)
+        assert observed == ("PENDING", False)
         assert reserve(self, *args, **kwargs)["status"] == "HELD"
         raise SystemExit("Simulated process interruption")
 
@@ -418,7 +475,9 @@ def test_retry_after_process_interrupt_with_autocommit_during_redis(sale, monkey
                 request_id, event_slug=event.slug, user_id=buyer.pk, ticket_type_id=ticket.pk,
                 quantity=2, token=token,
             )
-    assert InventoryRequest.objects.get(pk=request_id).status == "PENDING"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        observed = executor.submit(inspect_from_another_connection).result(timeout=5)
+    assert observed == ("PENDING", True)
     assert not Reservation.objects.exists()
     assert services.Inventory(ticket.pk).available() == 4
     assert buy(buyer_client(buyer), event, ticket, request_id, quantity=2).status_code == 201
