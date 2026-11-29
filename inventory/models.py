@@ -4,6 +4,8 @@ from django.conf import settings
 from django.db import models, router
 from django.utils import timezone
 
+ADMISSION_SESSION_UNIQUE = "inventory_request_admission_session_unique"
+
 
 class TicketType(models.Model):
     event = models.ForeignKey("events.Event", on_delete=models.CASCADE, related_name="ticket_types")
@@ -72,6 +74,8 @@ class InventoryRequest(models.Model):
     ttl_ms = models.PositiveIntegerField()
     status = models.CharField(max_length=18, choices=Status, default=Status.PENDING)
     result = models.JSONField(null=True, default=None)
+    admission_session_id = models.CharField(max_length=43, null=True, editable=False)
+    admission_expires_at = models.DateTimeField(null=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -87,6 +91,17 @@ class InventoryRequest(models.Model):
                     | models.Q(status__in=["HELD", "INSUFFICIENT_STOCK"], result__isnull=False)
                 ),
                 name="inventory_request_status_result",
+            ),
+            models.UniqueConstraint(fields=["admission_session_id"], name=ADMISSION_SESSION_UNIQUE),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(admission_session_id__isnull=True, admission_expires_at__isnull=True)
+                    | (
+                        models.Q(admission_session_id__isnull=False, admission_expires_at__isnull=False)
+                        & ~models.Q(admission_session_id="")
+                    )
+                ),
+                name="inventory_request_admission_pair",
             ),
         ]
 

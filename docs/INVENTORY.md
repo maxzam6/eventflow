@@ -16,13 +16,48 @@ The engine uses `INVENTORY_REDIS_URL` (default `redis://127.0.0.1:56380/4`) and 
 
 The global request index and ticket keys share one Redis instance. Original request outcomes and terminal reservations are retained for replay and recovery. Their storage grows until a retention policy is defined.
 
+## Purchase requests API
+
+Send `POST /api/v1/events/<slug>/purchase-requests/` with a logged-in Django session and a valid CSRF token. Send `Authorization: Bearer <admission_token>` for a new request and `Idempotency-Key: <canonical UUID>` for every submission. Use a JSON body with exactly two fields.
+
+```json
+{"ticket_type_id": 12, "quantity": 2}
+```
+
+The service takes the buyer identity from the Django session. The reservation TTL comes from `INVENTORY_RESERVATION_TTL_SECONDS` and defaults to 900 seconds. A new request requires a published event with Waiting Room enabled and an active ticket type for that event.
+
+A confirmed hold returns HTTP 201, including on replay.
+
+```json
+{
+  "request_id": "a23b5d27-0d0e-49fc-9ecf-2536ffd01be1",
+  "reservation_id": "70da5fe9-2ffd-4919-946d-eb0afa899cb3",
+  "status": "HELD",
+  "expires_at": "2026-11-30T04:15:00+00:00",
+  "available": 4
+}
+```
+
+| HTTP | Code |
+| --- | --- |
+| 400 | `INVALID_REQUEST` |
+| 401 | `INVALID_CREDENTIAL` |
+| 403 | `LOGIN_REQUIRED` or a Django CSRF rejection |
+| 404 | `TICKET_UNAVAILABLE` |
+| 409 | `IDEMPOTENCY_CONFLICT`, `ADMISSION_ALREADY_USED`, or `INSUFFICIENT_STOCK` |
+| 503 | `WAITING_ROOM_UNAVAILABLE`, `INVENTORY_UNAVAILABLE`, or `INVENTORY_PAUSED` |
+
+`INSUFFICIENT_STOCK` includes `request_id`, `status` and the original `available` count. It consumes the admission session because it is a confirmed purchase request.
+
 ## Durable reservation service
 
-Use `inventory.reservation_service.reserve_inventory(...)` from outside an existing database transaction. It commits a `PENDING` request to PostgreSQL, takes a row lock for that request, calls the Lua engine, and commits the original outcome. A successful hold and its confirmed request are committed together. `HELD` and `INSUFFICIENT_STOCK` replay their original result. Changing the user, ticket type, quantity, or TTL for the same global request UUID returns `IDEMPOTENCY_CONFLICT`.
+The application entry point is `inventory.reservation_service.submit_purchase_request(...)`. It first looks up existing requests by UUID and checks the logged-in owner, event, ticket type and quantity. An authorized replay uses the original result or resumes PENDING with the stored TTL. A matching replay remains available after the token expires or sale eligibility changes. A legacy PENDING request with null admission fields must present a valid token to attach admission and continue. A legacy confirmed request with null admission fields requires operator review.
+
+For a new request, the service validates the active Waiting Room lease through `WaitingRoom.verify_admission()` before committing a PENDING row. PostgreSQL enforces one request per admission session. The session ID and signed token deadline are recorded together. Redis I/O runs outside a PostgreSQL transaction under a shared advisory session lock that excludes recovery. A separate database transaction commits the original result and its reservation together. Purchase writes return `INVENTORY_PAUSED` if recovery holds the exclusive lock. Use a direct PostgreSQL connection or session pooling for these advisory locks. Admission is checked at Redis before the PostgreSQL write. The two stores do not share a transaction, so a lease can expire in the interval between those operations.
 
 A Redis timeout or a failed final database commit leaves the outcome unconfirmed. Retry with the same request UUID and arguments. If Redis retained its original result, the retry records that result without deducting again. After a Redis rebuild, a still-PENDING request is eligible for processing because PostgreSQL never confirmed an outcome. It may then receive a different reservation ID or result. A replayed `HELD` describes the original outcome even after the reservation becomes terminal.
 
-Use `release_reservation(id)` and `expire_reservation(id)` for durable state transitions. PostgreSQL and Redis recognize `HELD`, `RELEASED`, `EXPIRED`, and `CONSUMED`. The last three are terminal. Only `HELD` can restore stock. Expiry uses Redis TIME and restores stock once. `Inventory.due_reservation_ids(limit=...)` lists a bounded batch for a caller to process explicitly. A future purchase caller must require a valid Waiting Room Admission Token before creating a new inventory request. The caller also owns sale eligibility. Consumption remains a model state in this stage.
+Use `release_reservation(id)` and `expire_reservation(id)` for durable state transitions. PostgreSQL and Redis recognize `HELD`, `RELEASED`, `EXPIRED`, and `CONSUMED`. The last three are terminal. Only `HELD` can restore stock. Expiry uses Redis TIME and restores stock once. `Inventory.due_reservation_ids(limit=...)` lists a bounded batch for a caller to process explicitly. The purchase endpoint requires a valid Waiting Room Admission Token before creating a new inventory request. Consumption remains a model state in this stage.
 
 The raw Lua engine is an internal Redis primitive. Use the durable entry points for application writes. Direct Redis or database edits bypass coordination and must be suspended during recovery. If Redis acknowledges a change that PostgreSQL fails to record, retry the original operation. Recovery refuses a negative balance caused by inconsistent durable records.
 

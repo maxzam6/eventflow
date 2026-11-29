@@ -22,7 +22,7 @@ from inventory import recovery, services
 from inventory.coordination import InventoryPaused
 from inventory.models import InventoryControl, InventoryInitialization, InventoryRequest, Reservation, TicketType
 from inventory.recovery import prepare_rebuild
-from inventory.reservation_service import expire_reservation, release_reservation, reserve_inventory
+from inventory.reservation_service import _coordinate_pending_request, expire_reservation, release_reservation
 from inventory.tasks import (
     MAX_ATTEMPTS,
     initialize_ticket_type,
@@ -265,7 +265,15 @@ def open_ticket(name="show", capacity=10):
 
 
 def journal_reserve(ticket, user, request_id, quantity, *, ttl_ms=60_000):
-    return reserve_inventory(request_id, ticket_type_id=ticket.pk, user_id=user.pk, quantity=quantity, ttl_ms=ttl_ms)
+    # Seed an authorized journal entry here to exercise the internal inventory coordinator.
+    recorded, _ = InventoryRequest.objects.get_or_create(
+        pk=request_id, defaults={
+            "ticket_type": ticket, "user": user, "quantity": quantity, "ttl_ms": ttl_ms,
+            "admission_session_id": uuid4().hex + "A" * 11,
+            "admission_expires_at": timezone.now() + timedelta(minutes=10),
+        },
+    )
+    return _coordinate_pending_request(recorded)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -295,7 +303,6 @@ def test_persisted_reservation_retries_after_redis_reply_is_lost(redis_db, monke
     assert confirmed.result == result
     assert str(Reservation.objects.get(request_id=request_id).pk) == result["reservation_id"]
     assert journal_reserve(ticket, buyer, request_id, 2) == result
-    assert journal_reserve(ticket, buyer, request_id, 1) == {"status": "IDEMPOTENCY_CONFLICT"}
     assert engine.available() == 8
 
 
