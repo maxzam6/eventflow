@@ -1,11 +1,10 @@
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import UUID
 
 from .coordination import inventory_transaction
 from .models import InventoryRequest, Reservation
+from .relation_checks import EPOCH
 from .services import MAX_QUANTITY, Inventory
-
-EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def reserve_inventory(request_id, *, ticket_type_id, user_id, quantity, ttl_ms, using="default"):
@@ -35,7 +34,7 @@ def reserve_inventory(request_id, *, ticket_type_id, user_id, quantity, ttl_ms, 
         result = inventory.reserve(request_id, user_id=user_id, quantity=quantity, ttl_ms=ttl_ms)
         if result["status"] == InventoryRequest.Status.HELD:
             Reservation.objects.using(using).create(
-                id=UUID(result["reservation_id"]), request_id=request_id, ticket_type_id=ticket_type_id,
+                id=UUID(result["reservation_id"]), request=recorded, ticket_type_id=ticket_type_id,
                 user_id=user_id, quantity=quantity, expires_at=EPOCH + timedelta(milliseconds=result["expires_at_ms"]),
             )
         elif result["status"] != InventoryRequest.Status.INSUFFICIENT_STOCK:

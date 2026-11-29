@@ -38,7 +38,9 @@ class Reservation(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="reservations")
     ticket_type = models.ForeignKey(TicketType, on_delete=models.PROTECT, related_name="reservations")
-    request_id = models.UUIDField(unique=True)
+    request = models.OneToOneField(
+        "InventoryRequest", on_delete=models.PROTECT, db_column="request_id", related_name="reservation",
+    )
     quantity = models.PositiveIntegerField()
     status = models.CharField(max_length=8, choices=Status, default=Status.HELD)
     expires_at = models.DateTimeField()

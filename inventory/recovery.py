@@ -1,4 +1,5 @@
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -12,7 +13,7 @@ from django.utils import timezone
 from . import services
 from .coordination import recovery_lock
 from .models import InventoryControl, InventoryInitialization, InventoryRequest, Reservation, TicketType
-from .reservation_service import EPOCH
+from .relation_checks import EPOCH, epoch_ms, original_result_error, request_relation_error
 
 BATCH_SIZE = 200
 OPEN_WRITES = """
@@ -43,6 +44,7 @@ class RebuildPlan:
     requests: dict = field(default_factory=dict)
     expired: list = field(default_factory=list)
     pending: int = 0
+    reconciled: dict = field(default_factory=dict)
 
     def report(self):
         return {
@@ -52,6 +54,7 @@ class RebuildPlan:
             "active_holds": sum(map(len, self.expiry.values())),
             "confirmed_requests": len(self.requests),
             "pending_requests": self.pending,
+            "reconciled_requests": len(self.reconciled),
             "expired_holds": len(self.expired),
         }
 
@@ -79,93 +82,179 @@ def rebuild_inventory(*, confirm=False, using="default"):
         return _replace_inventory(redis, using)
 
 
+def _reservation_payload(row):
+    return {
+        "status": row.status,
+        "reservation_id": str(row.pk),
+        "quantity": row.quantity,
+        "expires_at_ms": epoch_ms(row.expires_at),
+    }
+
+
+def _request_fingerprint(row):
+    return {
+        "ticket_type_id": str(row.ticket_type_id),
+        "user_id": str(row.user_id),
+        "quantity": row.quantity,
+        "ttl_ms": row.ttl_ms,
+    }
+
+
 def _build_plan(redis, using):
     seconds, microseconds = redis.time()
     now_ms = seconds * 1000 + microseconds // 1000
     plan = RebuildPlan()
     plan.stock = dict(TicketType.objects.using(using).values_list("pk", "capacity"))
-    seen_reservations = {}
-    consumed_ids = set()
-    for row in Reservation.objects.using(using).iterator(chunk_size=BATCH_SIZE):
-        ticket = row.ticket_type_id
-        reservation_id = str(row.pk)
-        status = row.status
-        expires_at_ms = (row.expires_at - EPOCH) // timedelta(milliseconds=1)
-        if status == Reservation.Status.HELD and expires_at_ms <= now_ms:
-            status = Reservation.Status.EXPIRED
-            plan.expired.append(row.pk)
-        if status in (Reservation.Status.HELD, Reservation.Status.CONSUMED):
-            plan.stock[ticket] -= row.quantity
-        if status == Reservation.Status.CONSUMED:
-            consumed_ids.add(reservation_id)
-        if status == Reservation.Status.HELD:
-            plan.expiry[ticket][reservation_id] = expires_at_ms
-        plan.reservations[ticket][reservation_id] = {
-            "status": status, "reservation_id": reservation_id, "quantity": row.quantity,
-            "expires_at_ms": expires_at_ms,
-        }
-        seen_reservations[row.request_id] = (
-            str(row.pk), str(ticket), str(row.user_id), row.quantity, expires_at_ms,
-        )
+    requests = {}
+    durable_reservations = {}
+    for request in InventoryRequest.objects.using(using).select_related("reservation").iterator(chunk_size=BATCH_SIZE):
+        request_id = str(request.pk)
+        reservation = getattr(request, "reservation", None)
+        issue = request_relation_error(request, reservation)
+        if issue:
+            raise RecoveryError(f"PostgreSQL request {request_id}: {issue}")
+        requests[request_id] = request
+        if reservation is not None:
+            durable_reservations[str(reservation.pk)] = (reservation.ticket_type_id, _reservation_payload(reservation))
+
+    plan.reconciled = _check_existing_redis(redis, requests, durable_reservations)
+    plan.pending = sum(row.status == InventoryRequest.Status.PENDING for row in requests.values()) - len(plan.reconciled)
+    for request_id, request in requests.items():
+        result = plan.reconciled.get(request_id, request.result)
+        if result is None:
+            continue
+        plan.requests[request_id] = json.dumps({**_request_fingerprint(request), "result": json.dumps(result)})
+        if request_id in plan.reconciled and result["status"] == InventoryRequest.Status.HELD:
+            durable_reservations[result["reservation_id"]] = (request.ticket_type_id, {
+                name: result[name] for name in ("status", "reservation_id", "quantity", "expires_at_ms")
+            })
+
+    for reservation_id, (ticket, record) in durable_reservations.items():
+        deadline = record["expires_at_ms"]
+        if record["status"] == Reservation.Status.HELD and deadline <= now_ms:
+            record["status"] = Reservation.Status.EXPIRED
+            plan.expired.append(UUID(reservation_id))
+        if record["status"] in (Reservation.Status.HELD, Reservation.Status.CONSUMED):
+            plan.stock[ticket] -= record["quantity"]
+        if record["status"] == Reservation.Status.HELD:
+            plan.expiry[ticket][reservation_id] = deadline
+        plan.reservations[ticket][reservation_id] = record
     for ticket, available in plan.stock.items():
         if available < 0:
-            raise RecoveryError(f"Durable reservations exceed capacity for ticket type {ticket}")
+            raise RecoveryError(f"Durable and reconciled reservations exceed capacity for ticket type {ticket}")
         for reservation in plan.reservations[ticket].values():
             reservation["available"] = available
-
-    pending = {}
-    for row in InventoryRequest.objects.using(using).iterator(chunk_size=BATCH_SIZE):
-        request_id = str(row.pk)
-        fingerprint = {
-            "ticket_type_id": str(row.ticket_type_id), "user_id": str(row.user_id),
-            "quantity": row.quantity, "ttl_ms": row.ttl_ms,
-        }
-        if row.status == InventoryRequest.Status.PENDING:
-            if row.pk in seen_reservations:
-                raise RecoveryError("A PENDING request already has a durable reservation")
-            pending[request_id] = fingerprint
-            continue
-        result = row.result
-        if not isinstance(result, dict) or result.get("status") != row.status:
-            raise RecoveryError("A confirmed request lacks its original result")
-        if row.status == InventoryRequest.Status.HELD:
-            expected = (
-                result.get("reservation_id"), str(row.ticket_type_id), str(row.user_id),
-                row.quantity, result.get("expires_at_ms"),
-            )
-            if seen_reservations.get(row.pk) != expected or result.get("quantity") != row.quantity:
-                raise RecoveryError("A confirmed hold disagrees with its durable reservation")
-        elif row.pk in seen_reservations:
-            raise RecoveryError("An insufficient-stock request has a durable reservation")
-        plan.requests[request_id] = json.dumps({**fingerprint, "result": json.dumps(result)})
-    plan.pending = len(pending)
-    _check_existing_redis(redis, plan, pending, {row[0] for row in seen_reservations.values()}, consumed_ids)
     return plan
 
 
-def _check_existing_redis(redis, plan, pending, durable_reservation_ids, consumed_ids):
-    """Refuse to overwrite live Stage 4A records that never went through the journal."""
-    pending_reservations = set()
-    for request_id, value in redis.hscan_iter(f"{services.PREFIX}:requests"):
-        if request_id in plan.requests:
-            continue
-        if request_id not in pending:
-            raise RecoveryError("Redis contains unjournaled requests. Reconcile legacy requests before recovery.")
-        request = json.loads(value)
-        if any(request.get(field) != value for field, value in pending[request_id].items()):
-            raise RecoveryError("A Redis request disagrees with its durable PENDING inputs")
-        result = json.loads(request["result"])
-        if result["status"] == InventoryRequest.Status.HELD:
-            pending_reservations.add(result["reservation_id"])
+def _json_object(value, context):
+    try:
+        record = json.loads(value)
+    except (TypeError, ValueError):
+        raise RecoveryError(f"{context}: invalid JSON object") from None
+    if not isinstance(record, dict):
+        raise RecoveryError(f"{context}: invalid JSON object")
+    return record
 
-    known_ids = durable_reservation_ids | pending_reservations
-    for key in redis.scan_iter(match=f"{services.PREFIX}:*:reservations"):
-        for reservation_id, value in redis.hscan_iter(key):
-            if reservation_id not in known_ids:
-                raise RecoveryError("Redis contains unjournaled reservations. Reconcile them before recovery.")
-            record = json.loads(value)
-            if record["status"] == Reservation.Status.CONSUMED and reservation_id not in consumed_ids:
-                raise RecoveryError("A consumed Redis reservation lacks a durable CONSUMED record")
+
+def _matches(record, expected):
+    return all(type(record.get(key)) is type(value) and record[key] == value for key, value in expected.items())
+
+
+def _check_existing_redis(redis, requests, durable_reservations):
+    """Validate all surviving request results and per-ticket reservation indexes before replacement."""
+    reconciled = {}
+    expected_reservations = durable_reservations.copy()
+    expected_in_redis = set()
+    for request_id, value in redis.hscan_iter(f"{services.PREFIX}:requests"):
+        request = requests.get(request_id)
+        context = f"Redis request {request_id}"
+        if request is None:
+            raise RecoveryError(f"{context}: unjournaled requests must be reconciled before recovery")
+        envelope = _json_object(value, context)
+        if not _matches(envelope, _request_fingerprint(request)):
+            raise RecoveryError(f"{context}: request parameters disagree with PostgreSQL")
+        result = _json_object(envelope.get("result"), context)
+        issue = original_result_error(result, request.quantity)
+        if issue:
+            raise RecoveryError(f"{context}: {issue}")
+        if request.status == InventoryRequest.Status.PENDING:
+            reconciled[request_id] = result
+            if result["status"] == InventoryRequest.Status.HELD:
+                reservation_id = result["reservation_id"]
+                if reservation_id in expected_reservations:
+                    raise RecoveryError(f"{context}: reservation ID is already assigned")
+                expected_reservations[reservation_id] = (request.ticket_type_id, {
+                    name: result[name] for name in ("status", "reservation_id", "quantity", "expires_at_ms")
+                })
+        elif json.dumps(result, sort_keys=True) != json.dumps(request.result, sort_keys=True):
+            raise RecoveryError(f"{context}: original result disagrees with PostgreSQL")
+        if result["status"] == InventoryRequest.Status.HELD:
+            expected_in_redis.add((request.ticket_type_id, result["reservation_id"]))
+
+    observed = _audit_ticket_indexes(redis, expected_reservations)
+    missing = expected_in_redis - observed
+    if missing:
+        ticket, reservation_id = min(missing)
+        raise RecoveryError(f"Redis ticket {ticket}: HELD request result is missing Reservation {reservation_id}")
+    return reconciled
+
+
+def _audit_ticket_indexes(redis, expected_reservations):
+    pattern = re.compile(re.escape(services.PREFIX) + r":\{ticket_type:([1-9][0-9]*)\}:(reservations|expiry)")
+    ticket_ids = set()
+    for suffix in ("reservations", "expiry"):
+        for key in redis.scan_iter(match=f"{services.PREFIX}:*:{suffix}"):
+            match = pattern.fullmatch(key)
+            if match is None:
+                raise RecoveryError(f"Unexpected Redis inventory index key {key}")
+            ticket_ids.add(int(match[1]))
+
+    observed = set()
+    for ticket in sorted(ticket_ids):
+        _, reservations_key, expiry_key, _, _ = services.Inventory(ticket).keys
+        expiry = dict(redis.zscan_iter(expiry_key))
+        for reservation_id, value in redis.hscan_iter(reservations_key):
+            context = f"Redis ticket {ticket}, Reservation {reservation_id}"
+            expected = expected_reservations.get(reservation_id)
+            if expected is None:
+                raise RecoveryError(f"{context}: unjournaled reservation")
+            expected_ticket, expected_record = expected
+            if expected_ticket != ticket:
+                raise RecoveryError(f"{context}: belongs to ticket {expected_ticket}")
+            record = _json_object(value, context)
+            if not _matches(record, expected_record):
+                raise RecoveryError(f"{context}: current state or reservation data disagrees with the expected record")
+            score = expiry.pop(reservation_id, None)
+            if record["status"] == Reservation.Status.HELD:
+                if score is None:
+                    raise RecoveryError(f"{context}: HELD reservation is missing from expiry")
+                if score != record["expires_at_ms"]:
+                    raise RecoveryError(f"{context}: expiry score disagrees with expires_at_ms")
+            elif score is not None:
+                raise RecoveryError(f"{context}: terminal reservation is present in expiry")
+            observed.add((ticket, reservation_id))
+        if expiry:
+            reservation_id = min(expiry)
+            expected = expected_reservations.get(reservation_id)
+            if expected is not None and expected[0] != ticket:
+                raise RecoveryError(f"Redis ticket {ticket}: expiry member {reservation_id} belongs to ticket {expected[0]}")
+            raise RecoveryError(f"Redis ticket {ticket}: expiry member {reservation_id} has no Reservation in its hash")
+    return observed
+
+
+def _persist_reconciled(plan, using):
+    for request_id, result in plan.reconciled.items():
+        request = InventoryRequest.objects.using(using).get(pk=request_id)
+        if result["status"] == InventoryRequest.Status.HELD:
+            Reservation.objects.using(using).create(
+                id=UUID(result["reservation_id"]), request=request, ticket_type_id=request.ticket_type_id,
+                user_id=request.user_id, quantity=request.quantity,
+                expires_at=EPOCH + timedelta(milliseconds=result["expires_at_ms"]),
+            )
+        request.status = result["status"]
+        request.result = result
+        request.save(update_fields=["status", "result", "updated_at"], using=using)
 
 
 def _replace_inventory(redis, using):
@@ -178,6 +267,7 @@ def _replace_inventory(redis, using):
         plan = _build_plan(redis, using)
         _write_plan(redis, plan, gate)
         _verify_plan(redis, plan)
+        _persist_reconciled(plan, using)
         Reservation.objects.using(using).filter(pk__in=plan.expired).update(status=Reservation.Status.EXPIRED)
         _mark_initialized(plan.stock, using)
     first_deadline = min((deadline for ticket in plan.expiry.values() for deadline in ticket.values()), default=0)

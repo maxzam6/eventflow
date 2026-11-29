@@ -10,7 +10,8 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import DatabaseError, IntegrityError, connections, transaction
+from django.db import DatabaseError, IntegrityError, connection, connections, transaction
+from django.db.models.deletion import ProtectedError
 from django.test import override_settings
 from django.utils import timezone
 from kombu.exceptions import OperationalError
@@ -237,8 +238,11 @@ def test_rebuild_snapshot_reads_durable_inputs_without_reinitializing(redis_db):
     event = Event.objects.create(name="Sale", slug="sale")
     ticket = TicketType.objects.create(event=event, name="Standard", price="15.00", capacity=10)
     buyer = get_user_model().objects.create_user(username="buyer")
+    request = InventoryRequest.objects.create(
+        request_id=uuid4(), ticket_type=ticket, user=buyer, quantity=2, ttl_ms=1000,
+    )
     record = Reservation.objects.create(
-        user=buyer, ticket_type=ticket, request_id=uuid4(), quantity=2, expires_at=timezone.now(),
+        user=buyer, ticket_type=ticket, request=request, quantity=2, expires_at=timezone.now(),
     )
     assert prepare_rebuild(ticket.pk) == {
         "ticket_type_id": ticket.pk,
@@ -601,3 +605,255 @@ def test_beat_entry_reaches_a_real_celery_worker(redis_db, settings):
         scheduler.close()
         with Redis.from_url(settings.CELERY_BROKER_URL) as broker:
             broker.unlink(queue, f"_kombu.binding.{queue}")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reservation_request_is_one_to_one_and_protected_in_postgres(redis_db):
+    ticket, buyer = open_ticket()
+    request_id = uuid4()
+    held = journal_reserve(ticket, buyer, request_id, 2)
+    request = InventoryRequest.objects.get(pk=request_id)
+    reservation = request.reservation
+    assert str(reservation.pk) == held["reservation_id"]
+    assert reservation.request_id == request_id
+    assert reservation.request == request
+
+    fields = {"user": buyer, "ticket_type": ticket, "quantity": 2, "expires_at": reservation.expires_at}
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Reservation.objects.create(request_id=uuid4(), **fields)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Reservation.objects.create(request=request, **fields)
+    with pytest.raises(ProtectedError):
+        request.delete()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("DELETE FROM inventory_inventoryrequest WHERE request_id = %s", [request_id])
+    assert InventoryRequest.objects.get(pk=request_id).reservation.pk == reservation.pk
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("status", ["PENDING", "INSUFFICIENT_STOCK"])
+def test_durable_relation_check_rejects_unexpected_reservation(redis_db, status):
+    ticket, buyer = open_ticket()
+    request = InventoryRequest.objects.create(
+        request_id=uuid4(), ticket_type=ticket, user=buyer, quantity=1, ttl_ms=60000, status=status,
+        result={"status": status, "available": 0} if status == "INSUFFICIENT_STOCK" else None,
+    )
+    Reservation.objects.create(
+        request=request, ticket_type=ticket, user=buyer, quantity=1, expires_at=timezone.now(),
+    )
+    with pytest.raises(CommandError, match=f"{status} request has a Reservation"):
+        call_command("rebuild_inventory", "--check")
+    assert not InventoryControl.objects.filter(writes_paused=True).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("status", ["EXPIRED", "RELEASED", "CONSUMED"])
+def test_durable_relation_accepts_terminal_reservation_with_original_hold(redis_db, status):
+    ticket, buyer = open_ticket()
+    request_id = uuid4()
+    held = journal_reserve(ticket, buyer, request_id, 2)
+    Reservation.objects.filter(pk=held["reservation_id"]).update(status=status)
+    redis_db.unlink(*redis_db.scan_iter(match=f"{services.PREFIX}:*"))
+    report = recovery.rebuild_inventory(confirm=True)
+    assert report["available_by_ticket_type"][ticket.pk] == (8 if status == "CONSUMED" else 10)
+    assert InventoryRequest.objects.get(pk=request_id).result == held
+    assert Reservation.objects.get(request_id=request_id).status == status
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("field", ["user", "ticket_type", "quantity", "reservation_id", "expires_at_ms"])
+def test_durable_relation_rejects_disagreements(redis_db, field):
+    ticket, buyer = open_ticket()
+    request_id = uuid4()
+    held = journal_reserve(ticket, buyer, request_id, 2)
+    row = Reservation.objects.filter(pk=held["reservation_id"])
+    if field == "user":
+        row.update(user=get_user_model().objects.create_user(username="other-buyer"))
+    elif field == "ticket_type":
+        other, _ = open_ticket("another-show")
+        row.update(ticket_type=other)
+    elif field == "quantity":
+        row.update(quantity=3)
+    else:
+        changed = str(uuid4()) if field == "reservation_id" else held[field] + 1
+        InventoryRequest.objects.filter(pk=request_id).update(result={**held, field: changed})
+    with pytest.raises(CommandError, match=f"PostgreSQL request {request_id}.*disagrees"):
+        call_command("rebuild_inventory", "--check")
+
+
+def inventory_redis_snapshot(redis):
+    state = {}
+    for key in redis.scan_iter(match=f"{services.PREFIX}:*"):
+        if key == f"{services.PREFIX}:maintenance":
+            continue
+        kind = redis.type(key)
+        if kind == "string":
+            value = redis.get(key)
+        elif kind == "hash":
+            value = redis.hgetall(key)
+        else:
+            value = redis.zrange(key, 0, -1, withscores=True)
+        state[key] = (kind, value)
+    return state
+
+
+def restore_inventory_test_snapshot(redis, state):
+    keys = list(inventory_redis_snapshot(redis))
+    if keys:
+        redis.unlink(*keys)
+    for key, (kind, value) in state.items():
+        if kind == "string":
+            redis.set(key, value)
+        elif kind == "hash":
+            redis.hset(key, mapping=value)
+        else:
+            redis.zadd(key, dict(value))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(("fault", "message"), [
+    ("missing-expiry", "HELD reservation is missing from expiry"),
+    ("orphan-expiry", "has no Reservation in its hash"),
+    ("expiry-without-hash", "has no Reservation in its hash"),
+    ("released-expiry", "terminal reservation is present in expiry"),
+    ("consumed-expiry", "terminal reservation is present in expiry"),
+    ("wrong-score", "expiry score disagrees"),
+    ("wrong-ticket", "belongs to ticket"),
+    ("pending-missing-expiry", "HELD reservation is missing from expiry"),
+    ("pending-missing-record", "HELD request result is missing Reservation"),
+    ("confirmed-result", "original result disagrees with PostgreSQL"),
+    ("confirmed-parameters", "request parameters disagree with PostgreSQL"),
+    ("confirmed-current-status", "current state or reservation data disagrees"),
+])
+def test_recovery_preflight_preserves_data_and_gates(redis_db, monkeypatch, fault, message):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    stock, reservations_key, expiry, requests_key, gate = engine.keys
+    request_id = uuid4()
+    if fault.startswith("pending-"):
+        InventoryRequest.objects.create(
+            request_id=request_id, ticket_type=ticket, user=buyer, quantity=2, ttl_ms=60000,
+        )
+        held = engine.reserve(request_id, user_id=buyer.pk, quantity=2, ttl_ms=60000)
+    else:
+        held = journal_reserve(ticket, buyer, request_id, 2)
+    reservation_id = held["reservation_id"]
+    if fault == "released-expiry":
+        assert release_reservation(reservation_id) == "RELEASED"
+    if fault == "consumed-expiry":
+        Reservation.objects.filter(pk=reservation_id).update(status="CONSUMED")
+        redis_db.hset(reservations_key, reservation_id, json.dumps({**held, "status": "CONSUMED"}))
+        redis_db.zrem(expiry, reservation_id)
+    good = inventory_redis_snapshot(redis_db)
+
+    if fault in ("missing-expiry", "pending-missing-expiry"):
+        redis_db.zrem(expiry, reservation_id)
+    elif fault == "orphan-expiry":
+        redis_db.zadd(expiry, {str(uuid4()): held["expires_at_ms"]})
+    elif fault == "expiry-without-hash":
+        redis_db.delete(reservations_key)
+    elif fault in ("released-expiry", "consumed-expiry"):
+        redis_db.zadd(expiry, {reservation_id: held["expires_at_ms"]})
+    elif fault == "wrong-score":
+        redis_db.zadd(expiry, {reservation_id: held["expires_at_ms"] + 2})
+    elif fault == "wrong-ticket":
+        other_ticket_expiry = services.Inventory(ticket.pk + 100).keys[2]
+        redis_db.zadd(other_ticket_expiry, {reservation_id: held["expires_at_ms"]})
+    elif fault == "pending-missing-record":
+        redis_db.delete(reservations_key, expiry)
+    elif fault == "confirmed-result":
+        envelope = json.loads(redis_db.hget(requests_key, str(request_id)))
+        envelope["result"] = json.dumps({**held, "available": 7})
+        redis_db.hset(requests_key, str(request_id), json.dumps(envelope))
+    elif fault == "confirmed-parameters":
+        envelope = json.loads(redis_db.hget(requests_key, str(request_id)))
+        redis_db.hset(requests_key, str(request_id), json.dumps({**envelope, "ttl_ms": 2000}))
+    elif fault == "confirmed-current-status":
+        redis_db.hset(reservations_key, reservation_id, json.dumps({**held, "status": "EXPIRED"}))
+        redis_db.zrem(expiry, reservation_id)
+
+    corrupted = inventory_redis_snapshot(redis_db)
+    assert corrupted != good
+    with monkeypatch.context() as patch:
+        def unexpected_write(*args):
+            pytest.fail("Preflight failure must not write the rebuild plan")
+        patch.setattr(recovery, "_write_plan", unexpected_write)
+        with pytest.raises(CommandError, match=message):
+            call_command("rebuild_inventory", "--check")
+        assert inventory_redis_snapshot(redis_db) == corrupted
+        assert not redis_db.exists(gate)
+        assert not InventoryControl.objects.filter(writes_paused=True).exists()
+
+        with pytest.raises(CommandError, match=message):
+            call_command("rebuild_inventory", "--confirm")
+    assert inventory_redis_snapshot(redis_db) == corrupted
+    assert redis_db.get(stock) == good[stock][1]
+    assert redis_db.get(gate) == "rebuilding"
+    assert InventoryControl.objects.get(pk=1).writes_paused
+
+    restore_inventory_test_snapshot(redis_db, good)
+    call_command("rebuild_inventory", "--confirm")
+    assert redis_db.get(stock) == good[stock][1]
+    assert not redis_db.exists(gate)
+    assert not InventoryControl.objects.get(pk=1).writes_paused
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recovery_reconciles_intact_pending_held_and_denied_results(redis_db):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    held_request, denied_request, unresolved = (uuid4() for _ in range(3))
+    for request_id, quantity in ((held_request, 2), (denied_request, 10), (unresolved, 1)):
+        InventoryRequest.objects.create(
+            request_id=request_id, ticket_type=ticket, user=buyer, quantity=quantity, ttl_ms=60000,
+        )
+    held = engine.reserve(held_request, user_id=buyer.pk, quantity=2, ttl_ms=60000)
+    denied = engine.reserve(denied_request, user_id=buyer.pk, quantity=10, ttl_ms=60000)
+    assert held["status"] == "HELD"
+    assert denied["status"] == "INSUFFICIENT_STOCK"
+    report = recovery.rebuild_inventory()
+    assert report["pending_requests"] == 1 and report["reconciled_requests"] == 2
+    assert not Reservation.objects.exists()
+    assert InventoryRequest.objects.filter(status="PENDING").count() == 3
+    assert recovery.rebuild_inventory(confirm=True) == report
+    assert InventoryRequest.objects.get(pk=unresolved).status == "PENDING"
+    assert InventoryRequest.objects.get(pk=held_request).reservation.pk == UUID(held["reservation_id"])
+    assert InventoryRequest.objects.get(pk=denied_request).result == denied
+    assert not Reservation.objects.filter(request_id=denied_request).exists()
+    assert journal_reserve(ticket, buyer, held_request, 2) == held
+    assert journal_reserve(ticket, buyer, denied_request, 10) == denied
+    assert engine.available() == 8
+
+
+@pytest.mark.django_db(transaction=True)
+def test_durable_relation_rejects_held_request_without_reservation(redis_db):
+    ticket, buyer = open_ticket()
+    request_id = uuid4()
+    InventoryRequest.objects.create(
+        request_id=request_id, ticket_type=ticket, user=buyer, quantity=1, ttl_ms=60000, status="HELD",
+        result={"status": "HELD", "available": 9, "reservation_id": str(uuid4()),
+                "quantity": 1, "expires_at_ms": 1_900_000_000_000},
+    )
+    with pytest.raises(CommandError, match="HELD request is missing its Reservation"):
+        call_command("rebuild_inventory", "--check")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_preflight_reads_existing_held_state_before_expiring_due_reservation(redis_db):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    request_id = uuid4()
+    held = journal_reserve(ticket, buyer, request_id, 2, ttl_ms=50)
+    reservation_id = held["reservation_id"]
+    deadline = monotonic() + 3
+    while not engine.due_reservation_ids() and monotonic() < deadline:
+        sleep(0.02)
+    assert engine.due_reservation_ids() == [reservation_id]
+    assert recovery.rebuild_inventory()["expired_holds"] == 1
+    assert engine.available() == 8
+    assert Reservation.objects.get(pk=reservation_id).status == "HELD"
+    assert recovery.rebuild_inventory(confirm=True)["expired_holds"] == 1
+    assert engine.available() == 10
+    assert Reservation.objects.get(pk=reservation_id).status == "EXPIRED"
+    assert InventoryRequest.objects.get(pk=request_id).result == held
