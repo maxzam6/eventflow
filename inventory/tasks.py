@@ -7,11 +7,13 @@ from kombu.exceptions import OperationalError
 
 from .coordination import InventoryPaused, inventory_transaction
 from .models import InventoryInitialization, InventoryRequest, Reservation, TicketType
+from .reservation_service import expire_reservation
 from .services import Inventory, InventoryUnavailable
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 5
 SCAN_LIMIT = 20
+EXPIRY_BATCH_SIZE = 100
 
 
 def enqueue_inventory_initialization(ticket_type_id, using):
@@ -100,3 +102,22 @@ def scan_inventory_initializations(using="default"):
         if process_inventory_initialization(ticket_type_id, using) == "PAUSED":
             break
     return len(due_ids)
+
+
+@shared_task
+def expire_due_reservations(using="default"):
+    """Retry from the durable HELD rows even if Lua already removed the expiry member."""
+    candidates = list(
+        Reservation.objects.using(using).filter(status=Reservation.Status.HELD, expires_at__lte=timezone.now())
+        .order_by("expires_at", "pk").values_list("pk", flat=True)[:EXPIRY_BATCH_SIZE]
+    )
+    for reservation_id in candidates:
+        try:
+            status = expire_reservation(reservation_id, using=using)
+        except InventoryPaused:
+            break
+        if status not in (
+            Reservation.Status.EXPIRED, Reservation.Status.RELEASED, Reservation.Status.CONSUMED, "NOT_DUE",
+        ):
+            logger.error("Expiry of reservation %s requires inventory inspection (%s)", reservation_id, status)
+    return len(candidates)

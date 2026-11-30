@@ -112,6 +112,11 @@ TIME_ZONE = "UTC"
 CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_TASK_IGNORE_RESULT = True
 CELERY_BEAT_SCHEDULE = {
+    "expire-due-reservations": {
+        "task": "inventory.tasks.expire_due_reservations",
+        "schedule": 15.0,
+        "options": {"expires": 15},
+    },
     "scan-inventory-initializations": {
         "task": "inventory.tasks.scan_inventory_initializations",
         "schedule": 15.0,

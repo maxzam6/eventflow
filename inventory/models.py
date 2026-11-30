@@ -58,6 +58,9 @@ class Reservation(models.Model):
         ]
         indexes = [
             models.Index(fields=["ticket_type", "status", "expires_at"], name="reservation_ticket_expiry_idx"),
+            models.Index(
+                fields=["expires_at", "id"], condition=models.Q(status="HELD"), name="reservation_due_held_idx",
+            ),
         ]
 
 

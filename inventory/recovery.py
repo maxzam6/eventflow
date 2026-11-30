@@ -43,6 +43,7 @@ class RebuildPlan:
     expiry: dict = field(default_factory=lambda: defaultdict(dict))
     requests: dict = field(default_factory=dict)
     expired: list = field(default_factory=list)
+    reconciled_expiries: int = 0
     pending: int = 0
     reconciled: dict = field(default_factory=dict)
 
@@ -56,6 +57,7 @@ class RebuildPlan:
             "pending_requests": self.pending,
             "reconciled_requests": len(self.reconciled),
             "expired_holds": len(self.expired),
+            "reconciled_expiries": self.reconciled_expiries,
         }
 
 
@@ -117,7 +119,9 @@ def _build_plan(redis, using):
         if reservation is not None:
             durable_reservations[str(reservation.pk)] = (reservation.ticket_type_id, _reservation_payload(reservation))
 
-    plan.reconciled = _check_existing_redis(redis, requests, durable_reservations)
+    plan.reconciled, plan.reconciled_expiries = _check_existing_redis(
+        redis, requests, durable_reservations, now_ms, plan.stock,
+    )
     plan.pending = sum(row.status == InventoryRequest.Status.PENDING for row in requests.values()) - len(plan.reconciled)
     for request_id, request in requests.items():
         result = plan.reconciled.get(request_id, request.result)
@@ -161,11 +165,12 @@ def _matches(record, expected):
     return all(type(record.get(key)) is type(value) and record[key] == value for key, value in expected.items())
 
 
-def _check_existing_redis(redis, requests, durable_reservations):
+def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacities):
     """Validate all surviving request results and per-ticket reservation indexes before replacement."""
     reconciled = {}
     expected_reservations = durable_reservations.copy()
     expected_in_redis = set()
+    confirmed_due = set()
     for request_id, value in redis.hscan_iter(f"{services.PREFIX}:requests"):
         request = requests.get(request_id)
         context = f"Redis request {request_id}"
@@ -190,17 +195,39 @@ def _check_existing_redis(redis, requests, durable_reservations):
         elif json.dumps(result, sort_keys=True) != json.dumps(request.result, sort_keys=True):
             raise RecoveryError(f"{context}: original result disagrees with PostgreSQL")
         if result["status"] == InventoryRequest.Status.HELD:
-            expected_in_redis.add((request.ticket_type_id, result["reservation_id"]))
+            reservation_id = result["reservation_id"]
+            expected_in_redis.add((request.ticket_type_id, reservation_id))
+            if (
+                request.status == InventoryRequest.Status.HELD
+                and request.reservation.status == Reservation.Status.HELD
+                and result["expires_at_ms"] <= now_ms
+            ):
+                confirmed_due.add(reservation_id)
 
-    observed = _audit_ticket_indexes(redis, expected_reservations)
+    observed, credited = _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacities)
     missing = expected_in_redis - observed
     if missing:
         ticket, reservation_id = min(missing)
         raise RecoveryError(f"Redis ticket {ticket}: HELD request result is missing Reservation {reservation_id}")
-    return reconciled
+    if credited:
+        # Check the live balance before applying any additional due holds in the rebuild plan.
+        balances = {ticket: capacities[ticket] for ticket, _ in credited}
+        for reservation_id, (ticket, record) in expected_reservations.items():
+            if ticket not in balances:
+                continue
+            member = (ticket, reservation_id)
+            if member not in observed:
+                raise RecoveryError(f"Redis ticket {ticket}: incomplete reservation evidence for expiry reconciliation")
+            if member not in credited and record["status"] in (Reservation.Status.HELD, Reservation.Status.CONSUMED):
+                balances[ticket] -= record["quantity"]
+        for ticket, balance in balances.items():
+            stock_key = services.Inventory(ticket).keys[0]
+            if balance < 0 or redis.get(stock_key) != str(balance):
+                raise RecoveryError(f"Redis ticket {ticket}: stock disagrees with the credited expiry")
+    return reconciled, len(credited)
 
 
-def _audit_ticket_indexes(redis, expected_reservations):
+def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacities):
     pattern = re.compile(re.escape(services.PREFIX) + r":\{ticket_type:([1-9][0-9]*)\}:(reservations|expiry)")
     ticket_ids = set()
     for suffix in ("reservations", "expiry"):
@@ -211,6 +238,7 @@ def _audit_ticket_indexes(redis, expected_reservations):
             ticket_ids.add(int(match[1]))
 
     observed = set()
+    credited = set()
     for ticket in sorted(ticket_ids):
         _, reservations_key, expiry_key, _, _ = services.Inventory(ticket).keys
         expiry = dict(redis.zscan_iter(expiry_key))
@@ -224,7 +252,14 @@ def _audit_ticket_indexes(redis, expected_reservations):
                 raise RecoveryError(f"{context}: belongs to ticket {expected_ticket}")
             record = _json_object(value, context)
             if not _matches(record, expected_record):
-                raise RecoveryError(f"{context}: current state or reservation data disagrees with the expected record")
+                if (
+                    reservation_id not in confirmed_due
+                    or not _matches(record, {**expected_record, "status": Reservation.Status.EXPIRED.value})
+                    or type(record.get("available")) is not int
+                    or not 0 <= record["available"] <= capacities[ticket]
+                ):
+                    raise RecoveryError(f"{context}: current state or reservation data disagrees with the expected record")
+                credited.add((ticket, reservation_id))
             score = expiry.pop(reservation_id, None)
             if record["status"] == Reservation.Status.HELD:
                 if score is None:
@@ -240,7 +275,7 @@ def _audit_ticket_indexes(redis, expected_reservations):
             if expected is not None and expected[0] != ticket:
                 raise RecoveryError(f"Redis ticket {ticket}: expiry member {reservation_id} belongs to ticket {expected[0]}")
             raise RecoveryError(f"Redis ticket {ticket}: expiry member {reservation_id} has no Reservation in its hash")
-    return observed
+    return observed, credited
 
 
 def _persist_reconciled(plan, using):

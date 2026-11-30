@@ -18,13 +18,14 @@ from kombu.exceptions import OperationalError
 from redis import Redis
 
 from events.models import Event
-from inventory import recovery, services
+from inventory import recovery, services, tasks
 from inventory.coordination import InventoryPaused
 from inventory.models import InventoryControl, InventoryInitialization, InventoryRequest, Reservation, TicketType
 from inventory.recovery import prepare_rebuild
 from inventory.reservation_service import _coordinate_pending_request, expire_reservation, release_reservation
 from inventory.tasks import (
     MAX_ATTEMPTS,
+    expire_due_reservations,
     initialize_ticket_type,
     process_inventory_initialization,
     scan_inventory_initializations,
@@ -607,6 +608,19 @@ def test_beat_entry_reaches_a_real_celery_worker(redis_db, settings):
                 sleep(0.05)
             else:
                 pytest.fail("The scheduled initialization did not reach Celery")
+
+            buyer = get_user_model().objects.create_user(username="beat-expiry")
+            hold = journal_reserve(ticket, buyer, uuid4(), 1, ttl_ms=1)
+            config = app.conf.beat_schedule["expire-due-reservations"]
+            expiry_entry = ScheduleEntry(
+                name="expiry-test", app=app, **{**config, "options": {**config["options"], "queue": queue}},
+            )
+            scheduler.apply_async(expiry_entry, advance=False)
+            limit = monotonic() + 8
+            while not Reservation.objects.filter(pk=hold["reservation_id"], status="EXPIRED").exists():
+                if monotonic() >= limit:
+                    pytest.fail("The scheduled expiry did not reach Celery")
+                sleep(0.05)
         assert engine.available() == 4
     finally:
         scheduler.close()
@@ -864,3 +878,158 @@ def test_preflight_reads_existing_held_state_before_expiring_due_reservation(red
     assert engine.available() == 10
     assert Reservation.objects.get(pk=reservation_id).status == "EXPIRED"
     assert InventoryRequest.objects.get(pk=request_id).result == held
+
+
+def wait_for_due(engine, reservation_id):
+    deadline = monotonic() + 3
+    while reservation_id not in engine.due_reservation_ids():
+        if monotonic() >= deadline:
+            pytest.fail("Reservation was not due according to Redis TIME")
+        sleep(0.005)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("recovery_first", [False, True], ids=["worker-retry", "recovery-first"])
+def test_interrupted_expiry_converges_without_double_credit(redis_db, monkeypatch, recovery_first):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    request_id = uuid4()
+    hold = journal_reserve(ticket, buyer, request_id, 2, ttl_ms=5)
+    rid = hold["reservation_id"]
+    wait_for_due(engine, rid)
+
+    def interrupt(*args, **kwargs):
+        raise DatabaseError("Interrupted before ledger write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Reservation, "save", interrupt)
+        with pytest.raises(DatabaseError, match="Interrupted before ledger write"):
+            expire_due_reservations()
+    assert Reservation.objects.get(pk=rid).status == "HELD"
+    assert engine.available() == 10
+    assert engine.due_reservation_ids() == []
+    if recovery_first:
+        # Another due hold is still physically held. A later purchase also changed live
+        # stock since the first expiry. Its receipt's available is a historical value.
+        other = journal_reserve(ticket, buyer, uuid4(), 3, ttl_ms=5)
+        wait_for_due(engine, other["reservation_id"])
+        before = inventory_redis_snapshot(redis_db)
+        plan = recovery.rebuild_inventory()
+        assert plan["reconciled_expiries"] == 1 and plan["expired_holds"] == 2
+        assert inventory_redis_snapshot(redis_db) == before
+        assert Reservation.objects.get(pk=rid).status == "HELD"
+        assert recovery.rebuild_inventory(confirm=True) == plan
+        assert not InventoryControl.objects.get(pk=1).writes_paused
+        assert not redis_db.exists(engine.keys[4])
+    else:
+        assert expire_due_reservations() == 1
+    assert expire_due_reservations() == 0
+    assert expire_reservation(rid) == "EXPIRED"
+    assert Reservation.objects.get(pk=rid).status == "EXPIRED"
+    assert InventoryRequest.objects.get(pk=request_id).result == hold
+    assert engine.available() == 10
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("fault", ["no-receipt", "quantity", "deadline", "expiry-member", "stock", "released", "pending"])
+def test_recovery_refuses_unproven_expiry(redis_db, fault):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    request_id = uuid4()
+    hold = journal_reserve(ticket, buyer, request_id, 2, ttl_ms=5)
+    rid = hold["reservation_id"]
+    wait_for_due(engine, rid)
+    terminal = engine.expire(rid)
+    assert terminal["status"] == "EXPIRED"
+    stock, reservations, expiry, requests, gate = engine.keys
+    if fault == "no-receipt":
+        redis_db.hdel(requests, str(request_id))
+    elif fault == "quantity":
+        redis_db.hset(reservations, rid, json.dumps({**terminal, "quantity": 1}))
+    elif fault == "deadline":
+        redis_db.hset(reservations, rid, json.dumps({**terminal, "expires_at_ms": 1}))
+    elif fault == "expiry-member":
+        redis_db.zadd(expiry, {rid: hold["expires_at_ms"]})
+    elif fault == "stock":
+        redis_db.set(stock, 8)
+    elif fault == "released":
+        redis_db.hset(reservations, rid, json.dumps({**terminal, "status": "RELEASED"}))
+    elif fault == "pending":
+        Reservation.objects.get(pk=rid).delete()
+        InventoryRequest.objects.filter(pk=request_id).update(status="PENDING", result=None)
+    before = inventory_redis_snapshot(redis_db)
+    with pytest.raises(recovery.RecoveryError):
+        recovery.rebuild_inventory(confirm=True)
+    assert inventory_redis_snapshot(redis_db) == before
+    assert redis_db.get(gate) == "rebuilding"
+    assert InventoryControl.objects.get(pk=1).writes_paused
+    assert not Reservation.objects.filter(status="EXPIRED").exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_expiry_scan_is_bounded_and_concurrent_workers_share_the_transition(redis_db, monkeypatch):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    future = journal_reserve(ticket, buyer, uuid4(), 1)
+    consumed = journal_reserve(ticket, buyer, uuid4(), 2, ttl_ms=1)
+    cid = consumed["reservation_id"]
+    Reservation.objects.filter(pk=cid).update(status="CONSUMED")
+    redis_db.hset(engine.keys[1], cid, json.dumps({**consumed, "status": "CONSUMED"}))
+    redis_db.zrem(engine.keys[2], cid)
+    due = [journal_reserve(ticket, buyer, uuid4(), 1, ttl_ms=5)["reservation_id"] for _ in range(3)]
+    wait_for_due(engine, due[-1])
+    monkeypatch.setattr(tasks, "EXPIRY_BATCH_SIZE", 1)
+    both_selected = Barrier(2)
+
+    def overlap(reservation_id, **kwargs):
+        assert str(reservation_id) in due
+        both_selected.wait(timeout=5)
+        return expire_reservation(reservation_id, **kwargs)
+
+    def worker(_):
+        try:
+            return expire_due_reservations()
+        finally:
+            connections.close_all()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "expire_reservation", overlap)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(worker, range(2))) == [1, 1]
+    assert Reservation.objects.filter(status="EXPIRED").count() == 1
+    assert engine.available() == 5
+    assert [expire_due_reservations() for _ in range(3)] == [1, 1, 0]
+    assert Reservation.objects.get(pk=future["reservation_id"]).status == "HELD"
+    assert Reservation.objects.get(pk=cid).status == "CONSUMED"
+    assert engine.available() == 7
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("blocked", ["postgres-pause", "redis-pause", "redis-offline"])
+def test_expiry_worker_revisits_holds_after_a_dependency_recovers(redis_db, blocked):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    hold = journal_reserve(ticket, buyer, uuid4(), 2, ttl_ms=5)
+    rid = hold["reservation_id"]
+    wait_for_due(engine, rid)
+
+    if blocked == "postgres-pause":
+        control = InventoryControl.objects.create(writes_paused=True)
+        expire_due_reservations()
+        assert engine.available() == 8
+        control.writes_paused = False
+        control.save(update_fields=["writes_paused"])
+    elif blocked == "redis-pause":
+        redis_db.set(engine.keys[4], "rebuilding")
+        expire_due_reservations()
+        assert redis_db.get(engine.keys[0]) == "8"
+        redis_db.delete(engine.keys[4])
+    else:
+        with override_settings(INVENTORY_REDIS_URL="redis://127.0.0.1:1/4", INVENTORY_REDIS_TIMEOUT=0.2):
+            with pytest.raises(services.InventoryUnavailable):
+                expire_due_reservations()
+        assert engine.available() == 8
+    assert Reservation.objects.get(pk=rid).status == "HELD"
+    assert expire_due_reservations() == 1
+    assert Reservation.objects.get(pk=rid).status == "EXPIRED"
+    assert engine.available() == 10
