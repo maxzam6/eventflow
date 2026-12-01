@@ -24,6 +24,7 @@ INSTALLED_APPS = [
     "events",
     "waiting_room",
     "inventory",
+    "purchases",
 ]
 
 MIDDLEWARE = [
@@ -152,3 +153,7 @@ LOGGING = {
         "waiting_room": {"handlers": ["waiting_room"], "level": "INFO", "propagate": False},
     },
 }
+
+
+TICKET_PRICE_CURRENCY = os.environ.get("TICKET_PRICE_CURRENCY", "")
+OPEN_EXCHANGE_RATES_APP_ID = os.environ.get("OPEN_EXCHANGE_RATES_APP_ID", "")

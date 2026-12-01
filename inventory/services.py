@@ -74,6 +74,9 @@ class Inventory:
             quantity if type(quantity) is int and -MAX_QUANTITY <= quantity <= MAX_QUANTITY else "", ttl_ms,
         )
 
+    def inspect_hold(self, reservation_id: UUID) -> dict:
+        return self._run("inspect_hold", str(UUID(str(reservation_id))))
+
     def release(self, reservation_id: UUID) -> dict:
         return self._run("release", str(UUID(str(reservation_id))))
 

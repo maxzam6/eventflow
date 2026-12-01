@@ -88,7 +88,7 @@ if operation == 'due' then
     })
 end
 
-if operation ~= 'release' and operation ~= 'expire' then
+if operation ~= 'release' and operation ~= 'expire' and operation ~= 'inspect_hold' then
     return redis.error_reply('ERR Unknown inventory operation')
 end
 
@@ -98,6 +98,14 @@ if not stored then
     return reply('NOT_FOUND')
 end
 local reservation = cjson.decode(stored)
+if operation == 'inspect_hold' then
+    if type(reservation) ~= 'table' or type(reservation.status) ~= 'string' then
+        return reply('INVALID_RESERVATION')
+    end
+    reservation.now_ms = redis_ms()
+    reservation.expiry_score = tonumber(redis.call('ZSCORE', expiry, reservation_id) or '')
+    return cjson.encode(reservation)
+end
 -- RELEASED, EXPIRED and CONSUMED are terminal. Only a HELD hold restores stock.
 if reservation.status ~= 'HELD' then
     return stored

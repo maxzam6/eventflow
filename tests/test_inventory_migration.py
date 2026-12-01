@@ -76,7 +76,7 @@ def test_migration_rejects_orphans_and_inconsistency_then_preserves_valid_rows()
         assert any(value["foreign_key"] == ("inventory_inventoryrequest", "request_id") for value in for_request)
 
         executor = MigrationExecutor(connection)
-        latest = executor.migrate(executor.loader.graph.leaf_nodes("inventory")).apps
+        latest = executor.migrate(executor.loader.graph.leaf_nodes()).apps
         legacy = latest.get_model("inventory", "InventoryRequest").objects.get(pk=request_id)
         assert legacy.admission_session_id is None
         assert legacy.admission_expires_at is None
@@ -86,4 +86,4 @@ def test_migration_rejects_orphans_and_inconsistency_then_preserves_valid_rows()
         reservation_model.objects.filter(pk=reservation_id).delete()
         request_model.objects.filter(pk=request_id).delete()
         executor = MigrationExecutor(connection)
-        executor.migrate(executor.loader.graph.leaf_nodes("inventory"))
+        executor.migrate(executor.loader.graph.leaf_nodes())

@@ -28,6 +28,7 @@ uv run --locked pytest
 - [Waiting Room V1](docs/WAITING_ROOM.md) — 当前实现、Redis Key、API、测试和观测。
 - [CDN 与 NGINX 部署](docs/CDN_DEPLOYMENT.md) — 本地代理、静态缓存规则和生产源站保护。
 - [库存与预约过期](docs/INVENTORY.md) — 预占、过期任务和恢复。
+- [PurchaseRequest 与服务端报价](docs/PURCHASE_REQUESTS.md) — 购买快照、版本链和换算。
 - [交付路线图](docs/DELIVERY_ROADMAP.md) — 模块范围、验收证据和待决事项。
 - [初步架构](docs/INITIAL_ARCHITECTURE.md) — 运行基线、五层研究方向和验收思路。
 - [业务范围](docs/BUSINESS_SCOPE.md) — 流程、异常语义及 MVP 边界。
