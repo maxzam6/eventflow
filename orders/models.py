@@ -41,3 +41,23 @@ class Order(models.Model):
             models.CheckConstraint(condition=Q(amount__gte=0), name="order_amount_nonnegative"),
             models.CheckConstraint(condition=Q(expires_at__gt=F("created_at")), name="order_payment_window_valid"),
         ]
+
+
+class OrderReleaseIntent(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        APPLIED = "APPLIED", "Applied"
+        REJECTED = "REJECTED", "Rejected"
+
+    operation_id = models.UUIDField(primary_key=True, editable=False)
+    order = models.OneToOneField(Order, on_delete=models.PROTECT, related_name="release_intent")
+    status = models.CharField(max_length=8, choices=Status, default=Status.PENDING)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=["PENDING", "APPLIED", "REJECTED"]), name="order_release_intent_status_valid",
+            ),
+        ]

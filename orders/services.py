@@ -10,7 +10,7 @@ from inventory.models import Reservation
 from purchases.models import PurchaseRequest
 from purchases.services import PurchaseError, _verify_live_hold
 
-from .models import BLOCKING_ORDER, SINGLE_ACTIVE_ORDER, Order, OrderStatus
+from .models import BLOCKING_ORDER, SINGLE_ACTIVE_ORDER, Order, OrderReleaseIntent, OrderStatus
 
 PURCHASE_ORDER_UNIQUE = "orders_order_purchase_request_id_key"
 
@@ -108,6 +108,8 @@ def _payment_ttl():
 def _supersede(order):
     # Stage 2A can only stop unpaid pending orders. Payment integration must also check attempts here.
     if order.status != OrderStatus.PENDING_PAYMENT or order.paid_at is not None:
+        raise OrderError("ACTIVE_ORDER_EXISTS")
+    if OrderReleaseIntent.objects.filter(order=order, status=OrderReleaseIntent.Status.PENDING).exists():
         raise OrderError("ACTIVE_ORDER_EXISTS")
     order.status = OrderStatus.SUPERSEDED
     order.save(update_fields=["status", "updated_at"])

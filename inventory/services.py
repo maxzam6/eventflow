@@ -77,8 +77,11 @@ class Inventory:
     def inspect_hold(self, reservation_id: UUID) -> dict:
         return self._run("inspect_hold", str(UUID(str(reservation_id))))
 
-    def release(self, reservation_id: UUID) -> dict:
-        return self._run("release", str(UUID(str(reservation_id))))
+    def release(self, reservation_id: UUID, *, operation_id=None, quantity=None, expires_at_ms=None) -> dict:
+        reservation_id = str(UUID(str(reservation_id)))
+        if operation_id is None:
+            return self._run("release", reservation_id)
+        return self._run("release", reservation_id, str(UUID(str(operation_id))), quantity, expires_at_ms)
 
     def expire(self, reservation_id: UUID) -> dict:
         return self._run("expire", str(UUID(str(reservation_id))))

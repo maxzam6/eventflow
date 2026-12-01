@@ -10,6 +10,9 @@ from django.db import transaction
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from orders.models import OrderReleaseIntent, OrderStatus
+from orders.release_intents import persist_release
+
 from . import services
 from .coordination import recovery_lock
 from .models import InventoryControl, InventoryInitialization, InventoryRequest, Reservation, TicketType
@@ -44,6 +47,8 @@ class RebuildPlan:
     requests: dict = field(default_factory=dict)
     expired: list = field(default_factory=list)
     reconciled_expiries: int = 0
+    releases: list = field(default_factory=list)
+    pending_releases: int = 0
     pending: int = 0
     reconciled: dict = field(default_factory=dict)
 
@@ -58,6 +63,8 @@ class RebuildPlan:
             "reconciled_requests": len(self.reconciled),
             "expired_holds": len(self.expired),
             "reconciled_expiries": self.reconciled_expiries,
+            "reconciled_releases": len(self.releases),
+            "pending_releases": self.pending_releases,
         }
 
 
@@ -119,9 +126,13 @@ def _build_plan(redis, using):
         if reservation is not None:
             durable_reservations[str(reservation.pk)] = (reservation.ticket_type_id, _reservation_payload(reservation))
 
-    plan.reconciled, plan.reconciled_expiries = _check_existing_redis(
-        redis, requests, durable_reservations, now_ms, plan.stock,
+    intents = _release_intents(using, durable_reservations)
+    plan.reconciled, plan.reconciled_expiries, released = _check_existing_redis(
+        redis, requests, durable_reservations, now_ms, plan.stock, intents,
     )
+    plan.releases = [intents[reservation_id] for reservation_id in sorted(released)]
+    plan.pending_releases = sum(intent.status == OrderReleaseIntent.Status.PENDING for intent in intents.values())
+    plan.pending_releases -= len(plan.releases)
     plan.pending = sum(row.status == InventoryRequest.Status.PENDING for row in requests.values()) - len(plan.reconciled)
     for request_id, request in requests.items():
         result = plan.reconciled.get(request_id, request.result)
@@ -134,6 +145,9 @@ def _build_plan(redis, using):
             })
 
     for reservation_id, (ticket, record) in durable_reservations.items():
+        intent = intents.get(reservation_id)
+        if intent and (reservation_id in released or intent.status == OrderReleaseIntent.Status.APPLIED):
+            record.update(status=Reservation.Status.RELEASED, operation_id=str(intent.pk))
         deadline = record["expires_at_ms"]
         if record["status"] == Reservation.Status.HELD and deadline <= now_ms:
             record["status"] = Reservation.Status.EXPIRED
@@ -151,6 +165,26 @@ def _build_plan(redis, using):
     return plan
 
 
+def _release_intents(using, durable_reservations):
+    intents = {}
+    rows = OrderReleaseIntent.objects.using(using).exclude(
+        status=OrderReleaseIntent.Status.REJECTED,
+    ).select_related("order__reservation")
+    for intent in rows.iterator(chunk_size=BATCH_SIZE):
+        order = intent.order
+        reservation_id = str(order.reservation_id)
+        if reservation_id not in durable_reservations or reservation_id in intents or order.paid_at is not None:
+            raise RecoveryError(f"Release operation {intent.pk}: inconsistent reservation or order")
+        if intent.status == OrderReleaseIntent.Status.APPLIED:
+            valid = order.status == OrderStatus.CANCELLED and order.reservation.status == Reservation.Status.RELEASED
+        else:
+            valid = order.status == OrderStatus.PENDING_PAYMENT
+        if not valid:
+            raise RecoveryError(f"Release operation {intent.pk}: inconsistent order or reservation status")
+        intents[reservation_id] = intent
+    return intents
+
+
 def _json_object(value, context):
     try:
         record = json.loads(value)
@@ -165,12 +199,13 @@ def _matches(record, expected):
     return all(type(record.get(key)) is type(value) and record[key] == value for key, value in expected.items())
 
 
-def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacities):
+def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacities, intents):
     """Validate all surviving request results and per-ticket reservation indexes before replacement."""
     reconciled = {}
     expected_reservations = durable_reservations.copy()
     expected_in_redis = set()
     confirmed_due = set()
+    confirmed_holds = set()
     for request_id, value in redis.hscan_iter(f"{services.PREFIX}:requests"):
         request = requests.get(request_id)
         context = f"Redis request {request_id}"
@@ -197,14 +232,15 @@ def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacit
         if result["status"] == InventoryRequest.Status.HELD:
             reservation_id = result["reservation_id"]
             expected_in_redis.add((request.ticket_type_id, reservation_id))
-            if (
-                request.status == InventoryRequest.Status.HELD
-                and request.reservation.status == Reservation.Status.HELD
-                and result["expires_at_ms"] <= now_ms
-            ):
-                confirmed_due.add(reservation_id)
+            if request.status == InventoryRequest.Status.HELD:
+                confirmed_holds.add(reservation_id)
+                if request.reservation.status == Reservation.Status.HELD and result["expires_at_ms"] <= now_ms:
+                    confirmed_due.add(reservation_id)
 
-    observed, credited = _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacities)
+    observed, expired, released = _audit_ticket_indexes(
+        redis, expected_reservations, confirmed_due, capacities, intents, confirmed_holds,
+    )
+    credited = expired | {(expected_reservations[rid][0], rid) for rid in released}
     missing = expected_in_redis - observed
     if missing:
         ticket, reservation_id = min(missing)
@@ -217,17 +253,17 @@ def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacit
                 continue
             member = (ticket, reservation_id)
             if member not in observed:
-                raise RecoveryError(f"Redis ticket {ticket}: incomplete reservation evidence for expiry reconciliation")
+                raise RecoveryError(f"Redis ticket {ticket}: incomplete reservation evidence for terminal reconciliation")
             if member not in credited and record["status"] in (Reservation.Status.HELD, Reservation.Status.CONSUMED):
                 balances[ticket] -= record["quantity"]
         for ticket, balance in balances.items():
             stock_key = services.Inventory(ticket).keys[0]
             if balance < 0 or redis.get(stock_key) != str(balance):
-                raise RecoveryError(f"Redis ticket {ticket}: stock disagrees with the credited expiry")
-    return reconciled, len(credited)
+                raise RecoveryError(f"Redis ticket {ticket}: stock disagrees with the credited terminal state")
+    return reconciled, len(expired), released
 
 
-def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacities):
+def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacities, intents, confirmed_holds):
     pattern = re.compile(re.escape(services.PREFIX) + r":\{ticket_type:([1-9][0-9]*)\}:(reservations|expiry)")
     ticket_ids = set()
     for suffix in ("reservations", "expiry"):
@@ -238,7 +274,8 @@ def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacitie
             ticket_ids.add(int(match[1]))
 
     observed = set()
-    credited = set()
+    expired = set()
+    released = set()
     for ticket in sorted(ticket_ids):
         _, reservations_key, expiry_key, _, _ = services.Inventory(ticket).keys
         expiry = dict(redis.zscan_iter(expiry_key))
@@ -251,7 +288,21 @@ def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacitie
             if expected_ticket != ticket:
                 raise RecoveryError(f"{context}: belongs to ticket {expected_ticket}")
             record = _json_object(value, context)
-            if not _matches(record, expected_record):
+            intent = intents.get(reservation_id)
+            if "operation_id" in record or (intent and intent.status == OrderReleaseIntent.Status.APPLIED):
+                if (
+                    intent is None or reservation_id not in confirmed_holds
+                    or expected_record["status"] not in (Reservation.Status.HELD, Reservation.Status.RELEASED)
+                    or not _matches(record, {
+                        **expected_record, "status": Reservation.Status.RELEASED.value, "operation_id": str(intent.pk),
+                    })
+                    or type(record.get("available")) is not int
+                    or not 0 <= record["available"] <= capacities[ticket]
+                ):
+                    raise RecoveryError(f"{context}: unproven release receipt")
+                if intent.status == OrderReleaseIntent.Status.PENDING:
+                    released.add(reservation_id)
+            elif not _matches(record, expected_record):
                 if (
                     reservation_id not in confirmed_due
                     or not _matches(record, {**expected_record, "status": Reservation.Status.EXPIRED.value})
@@ -259,7 +310,7 @@ def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacitie
                     or not 0 <= record["available"] <= capacities[ticket]
                 ):
                     raise RecoveryError(f"{context}: current state or reservation data disagrees with the expected record")
-                credited.add((ticket, reservation_id))
+                expired.add((ticket, reservation_id))
             score = expiry.pop(reservation_id, None)
             if record["status"] == Reservation.Status.HELD:
                 if score is None:
@@ -275,7 +326,7 @@ def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacitie
             if expected is not None and expected[0] != ticket:
                 raise RecoveryError(f"Redis ticket {ticket}: expiry member {reservation_id} belongs to ticket {expected[0]}")
             raise RecoveryError(f"Redis ticket {ticket}: expiry member {reservation_id} has no Reservation in its hash")
-    return observed, credited
+    return observed, expired, released
 
 
 def _persist_reconciled(plan, using):
@@ -303,6 +354,8 @@ def _replace_inventory(redis, using):
         _write_plan(redis, plan, gate)
         _verify_plan(redis, plan)
         _persist_reconciled(plan, using)
+        for intent in plan.releases:
+            persist_release(intent, intent.order, intent.order.reservation, using)
         Reservation.objects.using(using).filter(pk__in=plan.expired).update(status=Reservation.Status.EXPIRED)
         _mark_initialized(plan.stock, using)
     first_deadline = min((deadline for ticket in plan.expiry.values() for deadline in ticket.values()), default=0)

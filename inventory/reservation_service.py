@@ -124,7 +124,11 @@ def _finish_reservation(reservation_id, operation, *, using):
 
         inventory = Inventory(reservation.ticket_type_id)
         finish = inventory.release if operation == "release" else inventory.expire
-        status = finish(reservation.pk)["status"]
+        result = finish(reservation.pk)
+        status = result["status"]
+        # An operation-tagged release must commit with its order and intent.
+        if status == Reservation.Status.RELEASED and result.get("operation_id"):
+            return status
         if status in (Reservation.Status.RELEASED, Reservation.Status.EXPIRED, Reservation.Status.CONSUMED):
             reservation.status = status
             reservation.save(update_fields=["status"], using=using)

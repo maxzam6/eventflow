@@ -106,15 +106,26 @@ if operation == 'inspect_hold' then
     reservation.expiry_score = tonumber(redis.call('ZSCORE', expiry, reservation_id) or '')
     return cjson.encode(reservation)
 end
+local operation_id = operation == 'release' and ARGV[3] or nil
 -- RELEASED, EXPIRED and CONSUMED are terminal. Only a HELD hold restores stock.
 if reservation.status ~= 'HELD' then
+    if operation_id and reservation.status == 'RELEASED' and reservation.operation_id ~= operation_id then
+        return reply('RELEASE_CONFLICT')
+    end
     return stored
 end
 if operation == 'expire' and reservation.expires_at_ms > redis_ms() then
     return reply('NOT_DUE')
 end
 -- Verify the expiry index can be read before writing any state.
-redis.call('ZSCORE', expiry, reservation_id)
+local expiry_score = redis.call('ZSCORE', expiry, reservation_id)
+if operation_id then
+    if reservation.reservation_id ~= reservation_id or reservation.quantity ~= tonumber(ARGV[4])
+        or reservation.expires_at_ms ~= tonumber(ARGV[5]) or tonumber(expiry_score) ~= reservation.expires_at_ms then
+        return reply('INVALID_RESERVATION')
+    end
+    reservation.operation_id = operation_id
+end
 reservation.status = operation == 'expire' and 'EXPIRED' or 'RELEASED'
 reservation.available = available + reservation.quantity
 local result = cjson.encode(reservation)
