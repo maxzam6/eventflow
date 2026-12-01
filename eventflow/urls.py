@@ -6,6 +6,7 @@ from purchases.views import InitialPurchaseView, PurchaseRevisionView
 
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("api/v1/", include("orders.urls")),
     path("api/v1/reservations/<uuid:reservation_id>/purchase-requests/", InitialPurchaseView.as_view(),
          name="initial-purchase"),
     path("api/v1/purchase-requests/<uuid:request_id>/revisions/", PurchaseRevisionView.as_view(),

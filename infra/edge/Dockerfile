@@ -12,4 +12,5 @@ COPY events ./events
 COPY waiting_room ./waiting_room
 COPY inventory ./inventory
 COPY purchases ./purchases
+COPY orders ./orders
 CMD ["/app/.venv/bin/python", "manage.py", "runserver", "0.0.0.0:8000", "--noreload"]

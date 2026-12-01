@@ -256,7 +256,8 @@ def test_migration_reports_existing_ids_and_can_be_reversed_without_losing_data(
             assert PurchaseRequest.objects.filter(pk=version.pk, status="SUPERSEDED").exists()
             transaction.set_rollback(True)
     finally:
-        MigrationExecutor(connection).migrate(after)
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
     assert PurchaseRequest.objects.values().get(pk=version.pk) == snapshot
     with pytest.raises(IntegrityError) as error, transaction.atomic():
         PurchaseRequest.objects.filter(pk=version.pk).update(status="SUPERSEDED")

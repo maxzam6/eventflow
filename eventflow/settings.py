@@ -25,6 +25,7 @@ INSTALLED_APPS = [
     "waiting_room",
     "inventory",
     "purchases",
+    "orders",
 ]
 
 MIDDLEWARE = [
@@ -154,6 +155,8 @@ LOGGING = {
     },
 }
 
+
+ORDER_PAYMENT_TTL = int(os.environ.get("ORDER_PAYMENT_TTL", "600"))
 
 TICKET_PRICE_CURRENCY = os.environ.get("TICKET_PRICE_CURRENCY", "")
 OPEN_EXCHANGE_RATES_APP_ID = os.environ.get("OPEN_EXCHANGE_RATES_APP_ID", "")
