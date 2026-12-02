@@ -77,6 +77,13 @@ class ReservationExpiryIntent(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
+        indexes = [
+            models.Index(
+                fields=["created_at", "operation_id"],
+                condition=models.Q(status="DISPATCHING"),
+                name="expiry_intent_pending_idx",
+            ),
+        ]
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(status__in=["DISPATCHING", "APPLIED", "REJECTED"]),
