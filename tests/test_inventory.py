@@ -933,7 +933,7 @@ def test_interrupted_expiry_converges_without_double_credit(redis_db, monkeypatc
         assert not InventoryControl.objects.get(pk=1).writes_paused
         assert not redis_db.exists(engine.keys[4])
     else:
-        assert expire_due_reservations() == 1
+        assert expire_due_reservations() == 0
         assert expire_reservation(rid) == "EXPIRY_RECOVERY_REQUIRED"
         assert engine.available() == 10
         assert recovery.rebuild_inventory(confirm=True)["reconciled_expiry_intents"] == 1

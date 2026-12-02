@@ -1,10 +1,13 @@
 import json
+from datetime import timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from django.db import DatabaseError, connection
+from django.utils import timezone
 
-from inventory import recovery, services
+from inventory import recovery, services, tasks
 from inventory.coordination import InventoryPaused
 from inventory.models import InventoryControl, Reservation, ReservationExpiryIntent
 from inventory.reservation_service import EXPIRY_RECOVERY_REQUIRED, expire_reservation, release_reservation
@@ -110,7 +113,7 @@ def test_uncertain_expiry_requires_recovery(due_hold, monkeypatch, failure):
     operation_id = _interrupt(engine, hold, monkeypatch, failure)
     previous = engine.available()
     for _ in range(2):
-        assert expire_due_reservations() == 1
+        assert expire_due_reservations() == 0
         assert expire_reservation(hold["reservation_id"]) == EXPIRY_RECOVERY_REQUIRED
         assert release_reservation(hold["reservation_id"]) == EXPIRY_RECOVERY_REQUIRED
         assert engine.available() == previous
@@ -119,6 +122,50 @@ def test_uncertain_expiry_requires_recovery(due_hold, monkeypatch, failure):
     assert report["pending_expiry_intents"] == 0 and report["reconciled_expiry_intents"] == 1
     assert report["reconciled_releases"] == 0 and report["reconciled_expiries"] == 0
     _assert_applied(engine, hold, operation_id)
+
+
+def test_expiry_scan_skips_dispatching_backlog(redis_db, monkeypatch, caplog):
+    ticket, buyer = open_ticket()
+    engine = services.Inventory(ticket.pk)
+    blocked = []
+    for _ in range(2):
+        hold = journal_reserve(ticket, buyer, uuid4(), 2, ttl_ms=5)
+        wait_for_due(engine, hold["reservation_id"])
+        intent = ReservationExpiryIntent.objects.create(reservation_id=hold["reservation_id"])
+        blocked.append((hold, intent.pk))
+
+    now = timezone.now()
+    ReservationExpiryIntent.objects.filter(pk=blocked[0][1]).update(created_at=now - timedelta(seconds=120))
+    healthy = journal_reserve(ticket, buyer, uuid4(), 2, ttl_ms=5)
+    wait_for_due(engine, healthy["reservation_id"])
+    assert all(hold["expires_at_ms"] < healthy["expires_at_ms"] for hold, _ in blocked)
+    monkeypatch.setattr(tasks, "EXPIRY_BATCH_SIZE", 2)
+
+    with (
+        patch.object(tasks, "expire_reservation", wraps=expire_reservation) as process,
+        patch.object(services.Inventory, "expire", autospec=True, side_effect=services.Inventory.expire) as lua,
+    ):
+        assert expire_due_reservations() == 1
+        process.assert_called_once()
+        lua.assert_called_once()
+        assert str(process.call_args.args[0]) == healthy["reservation_id"]
+        assert str(lua.call_args.args[1]) == healthy["reservation_id"]
+
+    assert Reservation.objects.get(pk=healthy["reservation_id"]).status == "EXPIRED"
+    assert "pending_expiry_intents=2 oldest_wait_seconds=" in caplog.text
+    wait_seconds = int(caplog.records[-1].getMessage().rsplit("=", 1)[1])
+    assert wait_seconds >= 120
+    for hold, _ in blocked:
+        assert _intent(hold).status == "DISPATCHING"
+        assert engine.inspect_hold(hold["reservation_id"])["status"] == "HELD"
+    assert engine.available() == 6
+
+    assert recovery.rebuild_inventory()["pending_expiry_intents"] == 2
+    report = recovery.rebuild_inventory(confirm=True)
+    assert report["pending_expiry_intents"] == 0
+    assert report["reconciled_expiry_intents"] == 2
+    for hold, operation_id in blocked:
+        _assert_applied(engine, hold, operation_id)
 
 
 @pytest.mark.parametrize("data_loss", ["partial", "partial-with-applied-history", "full"])

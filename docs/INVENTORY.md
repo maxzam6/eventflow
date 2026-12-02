@@ -84,11 +84,20 @@ Previously initialized tickets, tickets with durable reservations or confirmed r
 
 ## Reservation expiry worker
 
-With a Celery worker and one Beat process running, Beat schedules an expiry scan every 15 seconds. Each run selects at most 100 PostgreSQL `HELD` reservations ordered by deadline and ID. Migration `0005_reservation_due_index` adds a partial index for this scan. Deploy the migration before starting the updated Worker and Beat.
+Beat schedules an expiry scan every 15 seconds. Each run selects at most 100 due PostgreSQL `HELD` reservations ordered by deadline and ID. The scan excludes reservations with a `DISPATCHING` expiry intent before applying the batch limit. Migration `0005_reservation_due_index` adds the partial index for the scan.
 
-The worker calls `expire_reservation(id)` for each candidate. PostgreSQL serializes changes to a reservation with a row lock. Redis Lua uses Redis TIME for the final deadline check. Expiry restores stock and records an `EXPIRED` receipt atomically. If the worker stops after Lua removes the expiry index member but before PostgreSQL commits, the next scan still sees the `HELD` row. It records the existing `EXPIRED` result with a single stock credit across all attempts.
+Deploy the worker in this order.
 
-A missed tick, dependency failure or paused write gate leaves the affected `HELD` rows eligible for a later scan. An expired task message is replaced by a later tick. Missing inventory or reservation data is logged for inspection and the ledger remains held. Persistent failures among the oldest rows can delay the backlog. Monitor the age of the oldest due `HELD` row and investigate recurring scan errors.
+1. Stop Beat. Drain in-flight tasks and stop the old workers.
+2. Apply database migrations, including `inventory.0006_reservation_expiry_intent`.
+3. Start the new workers.
+4. Start Beat.
+
+The worker uses Redis TIME to verify the deadline and commits a `DISPATCHING` intent before calling Lua. Lua checks the deadline, returns stock, removes the expiry index member, and records an `EXPIRED` receipt atomically. PostgreSQL then confirms the reservation and the intent in one transaction.
+
+If Lua succeeds and PostgreSQL confirmation fails, the intent remains `DISPATCHING`. The ordinary scan skips it. Run `rebuild_inventory --check` to review the recovery plan, then run `rebuild_inventory --confirm` to replay the original operation UUID and confirm the terminal state.
+
+Each scan with a backlog logs `pending_expiry_intents` and `oldest_wait_seconds`. The age is measured from the oldest pending intent's creation time. A missed tick or paused write gate leaves due holds without a dispatching intent eligible for a later scan.
 
 ## Recovery
 
@@ -101,6 +110,6 @@ uv run --locked python manage.py rebuild_inventory --confirm
 
 Both modes take an exclusive PostgreSQL advisory lock. If writers are still active, lock acquisition fails and the command can be rerun when those transactions drain. `--check` prints a read-only plan. `--confirm` commits a durable pause and sets the Redis maintenance key. The command uses Redis TIME, subtracts unexpired `HELD` and all `CONSUMED` quantities from capacity, and changes expired holds to `EXPIRED` in PostgreSQL. Before replacing any key, the command compares surviving request parameters and original outcomes with PostgreSQL. It checks each ticket's reservation hash and expiry index in both directions, including state, membership, ticket ownership, and deadline. An intact Redis outcome for a PENDING request is persisted during recovery. A surviving HELD outcome for a PENDING request must have a matching HELD record and expiry score. PENDING requests with no surviving Redis outcome can be retried by UUID after reopening.
 
-Recovery can also finish an interrupted expiry when PostgreSQL still has a confirmed `HELD` reservation and Redis already has `EXPIRED`. The original Redis request fingerprint and response must match PostgreSQL. The terminal record must match the reservation ID, ticket, quantity, and deadline. Redis TIME must have reached the deadline, the expiry member must be gone, and the ticket's live stock must agree with the audited reservation records. Other mismatches fail preflight. The report counts these verified mismatches under `reconciled_expiries`, within `expired_holds`. The rebuild computes the new balance and records the terminal state before reopening.
+For a legacy expiry without an intent, recovery can reconcile a confirmed PostgreSQL `HELD` reservation against a surviving Redis `EXPIRED` record. The original Redis request fingerprint and response must match PostgreSQL. The terminal record must match the reservation ID, ticket, quantity, and deadline. Redis TIME must have reached the deadline, the expiry member must be gone, and the ticket's live stock must agree with the audited reservation records. Other mismatches fail preflight. The report counts these verified mismatches under `reconciled_expiries`, within `expired_holds`. The rebuild computes the new balance and records the terminal state before reopening.
 
 The command compares each rebuilt stock count, reservation hash, expiry index and request index against the plan before reopening writes. If a hold crosses its deadline during verification, the command keeps the pause and reports that a fresh run is needed. A failed preflight preserves the original Redis keys. A failure during `--confirm` leaves the committed pause in PostgreSQL. Correct the reported issue and rerun `--check` and `--confirm`. If a failure happens after keys were replaced and PostgreSQL has conflicting state, reconcile the surviving records before rerunning.

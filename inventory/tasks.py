@@ -2,11 +2,18 @@ import logging
 from datetime import timedelta
 
 from celery import shared_task
+from django.db.models import Count, Exists, Min, OuterRef
 from django.utils import timezone
 from kombu.exceptions import OperationalError
 
 from .coordination import InventoryPaused, inventory_transaction
-from .models import InventoryInitialization, InventoryRequest, Reservation, TicketType
+from .models import (
+    InventoryInitialization,
+    InventoryRequest,
+    Reservation,
+    ReservationExpiryIntent,
+    TicketType,
+)
 from .reservation_service import expire_reservation
 from .services import Inventory, InventoryUnavailable
 
@@ -106,9 +113,25 @@ def scan_inventory_initializations(using="default"):
 
 @shared_task
 def expire_due_reservations(using="default"):
-    """Retry from the durable HELD rows even if Lua already removed the expiry member."""
+    """Scan due holds whose expiry has not been dispatched."""
+    now = timezone.now()
+    dispatching = ReservationExpiryIntent.objects.using(using).filter(
+        status=ReservationExpiryIntent.Status.DISPATCHING,
+    )
+    backlog = dispatching.aggregate(count=Count("pk"), oldest=Min("created_at"))
+    if backlog["count"]:
+        oldest_wait_seconds = max(0, int((now - backlog["oldest"]).total_seconds()))
+        logger.warning(
+            "Expiry recovery backlog pending_expiry_intents=%d oldest_wait_seconds=%d",
+            backlog["count"], oldest_wait_seconds,
+        )
+
     candidates = list(
-        Reservation.objects.using(using).filter(status=Reservation.Status.HELD, expires_at__lte=timezone.now())
+        Reservation.objects.using(using).filter(
+            ~Exists(dispatching.filter(reservation_id=OuterRef("pk"))),
+            status=Reservation.Status.HELD,
+            expires_at__lte=now,
+        )
         .order_by("expires_at", "pk").values_list("pk", flat=True)[:EXPIRY_BATCH_SIZE]
     )
     for reservation_id in candidates:
