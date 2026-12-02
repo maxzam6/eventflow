@@ -5,9 +5,11 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
-from django.db import DatabaseError, connections
+from django.db import DatabaseError, IntegrityError, connections, transaction
+from redis import Redis
+from redis.exceptions import ResponseError
 
-from inventory import recovery, services
+from inventory import recovery, reservation_service, services
 from inventory.coordination import InventoryPaused
 from inventory.models import InventoryControl, Reservation
 from inventory.relation_checks import EPOCH, epoch_ms
@@ -16,7 +18,7 @@ from orders.models import Order, OrderReleaseIntent
 from orders.release_intents import ReleaseIntentConflict, coordinate_release_intent, record_release_intent
 from orders.services import OrderError, create_order
 from purchases.services import revise_purchase
-from test_inventory import disable_broker_publish, redis_db
+from test_inventory import disable_broker_publish, journal_reserve, redis_db
 from test_orders import open_checkout
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -58,20 +60,20 @@ def assert_applied(order, intent, engine):
     assert engine.inspect_hold(order.reservation_id)["operation_id"] == str(intent.pk)
 
 
-@pytest.mark.parametrize("recovery_first", [False, True])
-def test_release_interruption_converges_in_either_order(pending, monkeypatch, recovery_first):
+@pytest.mark.parametrize("ordinary_retry_first", [False, True])
+def test_release_interruption_converges_under_recovery(pending, monkeypatch, ordinary_retry_first):
     engine, order, intent = pending
     interrupt_release(intent, monkeypatch)
     assert engine.available() == 10
     assert engine.inspect_hold(order.reservation_id)["operation_id"] == str(intent.pk)
-    assert expire_reservation(order.reservation_id) == "RELEASED"
-    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PENDING")
-    if recovery_first:
-        assert recovery.rebuild_inventory()["reconciled_releases"] == 1
-        assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PENDING")
-        assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
-    else:
-        assert coordinate_release_intent(intent.pk).status == "APPLIED"
+    assert expire_reservation(order.reservation_id) == "NOT_DUE"
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="DISPATCHING")
+    if ordinary_retry_first:
+        assert coordinate_release_intent(intent.pk).status == "DISPATCHING"
+        assert engine.available() == 10
+    assert recovery.rebuild_inventory()["reconciled_releases"] == 1
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="DISPATCHING")
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
     assert_applied(order, intent, engine)
     assert coordinate_release_intent(intent.pk).status == "APPLIED"
     assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 0
@@ -83,12 +85,11 @@ def test_full_redis_inventory_loss_restores_held_baseline_before_original_retry(
     interrupt_release(intent, monkeypatch)
     redis_db.unlink(*redis_db.scan_iter(match=f"{services.PREFIX}:*"))
     assert engine.available() is None
-    report = recovery.rebuild_inventory(confirm=True)
+    report = recovery.rebuild_inventory()
     assert report["reconciled_releases"] == 0 and report["pending_releases"] == 1
-    assert engine.available() == 8
-    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PENDING")
-    assert "operation_id" not in engine.inspect_hold(order.reservation_id)
-    assert coordinate_release_intent(intent.pk).status == "APPLIED"
+    assert report["available_by_ticket_type"][engine.ticket_type_id] == 8
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="DISPATCHING")
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
     assert_applied(order, intent, engine)
 
     redis_db.unlink(*redis_db.scan_iter(match=f"{services.PREFIX}:*"))
@@ -105,7 +106,8 @@ def test_repeated_operation_cannot_claim_or_credit_another_receipt(pending, monk
     kwargs = {"quantity": order.reservation.quantity, "expires_at_ms": epoch_ms(order.reservation.expires_at)}
     assert engine.release(order.reservation_id, operation_id=uuid4(), **kwargs) == {"status": "RELEASE_CONFLICT"}
     assert engine.release(order.reservation_id, operation_id=intent.pk, **kwargs)["operation_id"] == str(intent.pk)
-    assert coordinate_release_intent(intent.pk).status == "APPLIED"
+    assert coordinate_release_intent(intent.pk).status == "DISPATCHING"
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
     assert_applied(order, intent, engine)
 
 
@@ -141,9 +143,10 @@ def test_unproven_release_cannot_open_recovery_gate(pending, redis_db, monkeypat
         recovery.rebuild_inventory(confirm=True)
     assert redis_db.get(gate) == "rebuilding"
     assert InventoryControl.objects.get(pk=1).writes_paused
-    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PENDING")
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="DISPATCHING")
+    assert coordinate_release_intent(intent.pk).status == "DISPATCHING"
     with pytest.raises(InventoryPaused):
-        coordinate_release_intent(intent.pk)
+        engine.initialize(10)
 
 
 def test_recovery_verification_failure_can_be_retried_with_same_operation(pending, redis_db, monkeypatch):
@@ -159,7 +162,7 @@ def test_recovery_verification_failure_can_be_retried_with_same_operation(pendin
             recovery.rebuild_inventory(confirm=True)
     assert InventoryControl.objects.get(pk=1).writes_paused
     assert redis_db.get(engine.keys[4]) == "rebuilding"
-    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PENDING")
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="DISPATCHING")
     assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
     assert_applied(order, intent, engine)
 
@@ -169,7 +172,7 @@ def test_pending_intent_blocks_supersession(pending):
     latest, _ = revise_purchase(order.purchase_request_id, user_id=order.reservation.user_id, idempotency_key=uuid4())
     with pytest.raises(OrderError, match="ACTIVE_ORDER_EXISTS"):
         create_order(latest.pk, user_id=order.reservation.user_id)
-    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PENDING")
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="PREPARED")
 
 
 def make_due(engine, order, redis):
@@ -229,8 +232,107 @@ def test_release_and_expiry_compete_for_one_terminal_transition(pending, redis_d
         assert pid1 != pid2
     if expiry_first:
         assert (result1, result2) == ("EXPIRED", "REJECTED")
-        assert_state(order, intent, reservation="EXPIRED", order_status="PENDING_PAYMENT", intent_status="REJECTED")
+        assert_state(order, intent, reservation="EXPIRED", order_status="EXPIRED", intent_status="REJECTED")
         assert engine.available() == 10
     else:
         assert (result1, result2) == ("APPLIED", "RELEASED")
         assert_applied(order, intent, engine)
+
+
+def test_partial_redis_rollback_cannot_double_credit_on_direct_retry(pending, redis_db, monkeypatch):
+    engine, order, intent = pending
+    rid = str(order.reservation_id)
+    original_hash = redis_db.hget(engine.keys[1], rid)
+    original_score = redis_db.zscore(engine.keys[2], rid)
+    interrupt_release(intent, monkeypatch)
+    redis_db.hset(engine.keys[1], rid, original_hash)
+    redis_db.zadd(engine.keys[2], {rid: original_score})
+    assert engine.available() == 10
+    assert engine.inspect_hold(rid)["status"] == "HELD"
+
+    assert coordinate_release_intent(intent.pk).status == "DISPATCHING"
+    assert expire_reservation(rid) == "NOT_DUE"
+    assert engine.available() == 10
+    assert_state(order, intent, reservation="HELD", order_status="PENDING_PAYMENT", intent_status="DISPATCHING")
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
+    assert_applied(order, intent, engine)
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 0
+    assert_applied(order, intent, engine)
+
+
+@pytest.mark.parametrize("status", ["PENDING_PAYMENT", "RECONCILING"])
+def test_interrupted_expiry_synchronizes_order_and_rejects_intent(pending, redis_db, monkeypatch, status):
+    engine, order, intent = pending
+    Order.objects.filter(pk=order.pk).update(status=status)
+    make_due(engine, order, redis_db)
+
+    def fail(*args):
+        raise DatabaseError("Expired before PostgreSQL commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reservation_service, "expire_orders", fail)
+        with pytest.raises(DatabaseError, match="Expired before PostgreSQL commit"):
+            expire_reservation(order.reservation_id)
+    assert engine.available() == 10
+    assert_state(order, intent, reservation="HELD", order_status=status, intent_status="PREPARED")
+    assert expire_reservation(order.reservation_id) == "EXPIRED"
+    assert expire_reservation(order.reservation_id) == "EXPIRED"
+    assert engine.available() == 10
+    expected = "EXPIRED" if status == "PENDING_PAYMENT" else status
+    assert_state(order, intent, reservation="EXPIRED", order_status=expected, intent_status="REJECTED")
+
+
+def test_operation_id_and_order_are_both_unique_in_postgresql(pending):
+    _, order, intent = pending
+    _, buyer, purchase = open_checkout("release-intent-duplicate")
+    other, _ = create_order(purchase.pk, user_id=buyer.pk)
+    for order_id, operation_id in [(order.pk, uuid4()), (other.pk, intent.pk)]:
+        with pytest.raises(IntegrityError), transaction.atomic():
+            OrderReleaseIntent.objects.create(order_id=order_id, operation_id=operation_id)
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_redis_gate_opens_last_and_failure_reinstates_both_gates(pending, redis_db, monkeypatch, lost_reply):
+    engine, order, intent = pending
+    interrupt_release(intent, monkeypatch)
+    evaluate = Redis.eval
+
+    def fail_open(client, script, numkeys, *args):
+        if script != recovery.OPEN_WRITES:
+            return evaluate(client, script, numkeys, *args)
+        assert not InventoryControl.objects.get(pk=1).writes_paused
+        assert redis_db.get(engine.keys[4]) == "rebuilding"
+        with pytest.raises(InventoryPaused):
+            engine.release(order.reservation_id)
+        with pytest.raises(ResponseError, match="Inventory keys disagree"):
+            keys = [*engine.keys[:-1], f"{services.PREFIX}:different-gate"]
+            evaluate(redis_db, services.SCRIPT, len(keys), *keys, "release", str(order.reservation_id))
+        if lost_reply:
+            assert evaluate(client, script, numkeys, *args) == 1
+        raise recovery.RecoveryError("Injected gate failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Redis, "eval", fail_open)
+        with pytest.raises(recovery.RecoveryError, match="Injected gate failure"):
+            recovery.rebuild_inventory(confirm=True)
+    assert InventoryControl.objects.get(pk=1).writes_paused
+    assert redis_db.get(engine.keys[4]) == "rebuilding"
+    with pytest.raises(InventoryPaused):
+        engine.initialize(10)
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 0
+    assert_applied(order, intent, engine)
+
+
+def test_recovery_can_replay_if_released_stock_was_already_sold(pending, monkeypatch):
+    engine, order, intent = pending
+    interrupt_release(intent, monkeypatch)
+    ticket = order.reservation.ticket_type
+    buyer = order.reservation.user
+    another = journal_reserve(ticket, buyer, uuid4(), 10)
+    assert another["status"] == "HELD"
+    assert engine.available() == 0
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_releases"] == 1
+    assert_state(order, intent, reservation="RELEASED", order_status="CANCELLED", intent_status="APPLIED")
+    assert engine.available() == 0
+    assert engine.inspect_hold(order.reservation_id)["operation_id"] == str(intent.pk)
+    assert engine.inspect_hold(another["reservation_id"])["status"] == "HELD"

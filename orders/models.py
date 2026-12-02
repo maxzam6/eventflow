@@ -45,19 +45,21 @@ class Order(models.Model):
 
 class OrderReleaseIntent(models.Model):
     class Status(models.TextChoices):
-        PENDING = "PENDING", "Pending"
+        PREPARED = "PREPARED", "Prepared"
+        DISPATCHING = "DISPATCHING", "Dispatching"
         APPLIED = "APPLIED", "Applied"
         REJECTED = "REJECTED", "Rejected"
 
     operation_id = models.UUIDField(primary_key=True, editable=False)
     order = models.OneToOneField(Order, on_delete=models.PROTECT, related_name="release_intent")
-    status = models.CharField(max_length=8, choices=Status, default=Status.PENDING)
+    status = models.CharField(max_length=11, choices=Status, default=Status.PREPARED)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=Q(status__in=["PENDING", "APPLIED", "REJECTED"]), name="order_release_intent_status_valid",
+                condition=Q(status__in=["PREPARED", "DISPATCHING", "APPLIED", "REJECTED"]),
+                name="order_release_intent_status_valid",
             ),
         ]

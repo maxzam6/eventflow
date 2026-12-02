@@ -109,7 +109,9 @@ def _supersede(order):
     # Stage 2A can only stop unpaid pending orders. Payment integration must also check attempts here.
     if order.status != OrderStatus.PENDING_PAYMENT or order.paid_at is not None:
         raise OrderError("ACTIVE_ORDER_EXISTS")
-    if OrderReleaseIntent.objects.filter(order=order, status=OrderReleaseIntent.Status.PENDING).exists():
+    if OrderReleaseIntent.objects.filter(
+        order=order, status__in=[OrderReleaseIntent.Status.PREPARED, OrderReleaseIntent.Status.DISPATCHING],
+    ).exists():
         raise OrderError("ACTIVE_ORDER_EXISTS")
     order.status = OrderStatus.SUPERSEDED
     order.save(update_fields=["status", "updated_at"])

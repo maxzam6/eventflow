@@ -1,13 +1,20 @@
 # 订单释放意图与库存恢复
 
-订单释放由两个内部服务调用协调。先用 `record_release_intent(order_id, operation_id)` 提交 PostgreSQL 意图，然后用 `coordinate_release_intent(operation_id)` 执行或重试。每笔 Order 保存一个操作 UUID。意图有 `PENDING`、`APPLIED` 和 `REJECTED` 三种状态。一个未决意图会阻止旧订单被替换。
+先提交 PostgreSQL 释放意图。每个 Order 只允许一条记录，操作 UUID 全局唯一。内部服务 coordinate_release_intent 按以下状态执行。
 
-协调按库存 Advisory Lock、Reservation、Order、意图的顺序加锁。首次 Redis 释放在同一个 Lua 操作中恢复库存、移除到期索引，并在终态记录中保存 `operation_id`。同 UUID 重试读取已有回执。不同 UUID 得到释放冲突。过期或消费先成功时，取消意图被拒绝，Order 不会变为 CANCELLED。只有核验归属后的 RELEASED 回执能让 PostgreSQL 在同一事务中记录 Reservation RELEASED、Order CANCELLED 和意图 APPLIED。
+| 状态 | 行为 |
+| --- | --- |
+| PREPARED | 意图已提交。首次执行在接触 Redis 前提交 DISPATCHING。 |
+| DISPATCHING | Redis 操作可能已执行。普通重试只返回该状态，库存到期扫描也跳过此预留。用 rebuild_inventory --confirm 收敛。 |
+| APPLIED | 核验 UUID 后，PostgreSQL 在同一事务提交 Reservation RELEASED 和 Order CANCELLED。 |
+| REJECTED | 释放被过期或其他终态抢先。 |
 
-普通库存过期扫描遇到带 UUID 的 RELEASED 回执时，保留 PostgreSQL 记录交给意图协调，避免只记账 Reservation 而遗留订单。InventoryRequest 继续保存原始预占结果。
+共享会话 Advisory Lock 覆盖首次执行的两个提交。Reservation 行锁串行化到期和释放。到期获胜时，Reservation EXPIRED、Order 从 PENDING_PAYMENT 转为 EXPIRED 和意图 REJECTED 在同一 PostgreSQL 事务提交。Order RECONCILING 保留原状态。迁移将旧 PENDING 意图按结果不明处理，并同步已有过期预留的订单状态。
 
 ## 恢复
 
-`rebuild_inventory --check` 报告 `reconciled_releases` 和 `pending_releases`。在独占锁下，恢复仅接受与合法意图、原始库存请求、预留 ID 和数量、截止时间、到期索引及实存余量一致的回执。已有 APPLIED 意图的操作 UUID 可从 PostgreSQL 恢复。若核验或写入失败，`--confirm` 保持维护门关闭，修复问题后可重新运行。
+rebuild_inventory --check 预览库存基线和未决意图。--confirm 在独占锁和两道维护门保护下重建基线。已有释放回执须通过操作 UUID、原始请求、预留身份、到期索引及余量核验。DISPATCHING 以 PostgreSQL 库存基线重放，不沿用 Redis 旧库存计数。Redis 全量丢失后使用同一基线。已到期且缺乏可靠释放证据的预留按过期结算。
 
-如果 Redis 库存命名空间全量丢失，`--confirm` 先从 PostgreSQL 重建并验证库存基线。没有回执的 PENDING 意图仍保留，库存按重建时有效的 HELD 记录扣留。待写入重新开放后，使用同一操作 UUID 调用内部协调服务。若库存已先过期，协调将拒绝该意图。若仍是 HELD，Lua 执行释放并生成新回执，随后 PostgreSQL 提交结果。
+恢复使用原 Lua 和 UUID 在临时 Redis 键上重放，核对回执、库存和到期索引后，正式快照用一次 Redis 事务发布。复核正式快照后提交 PostgreSQL 结果。临时键带有 TTL。已经归还的库存可能在故障窗口中被其他预留占用，此时仅允许临时基线为负，重放后的正式快照必须满足容量约束。
+
+恢复在独占锁内先清除 PostgreSQL 暂停标记，最后移除 Redis 维护键。解除 Redis 门报错时重新关闭可达的维护门。解除动作若已执行但失去应答，正式快照和 PostgreSQL 提交均已核验。运维可重新执行恢复。

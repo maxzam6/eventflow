@@ -14,6 +14,16 @@ local function redis_ms()
     return tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 end
 
+-- Bind all keys to the stock namespace. A caller cannot substitute an open gate for live keys.
+local root = string.match(stock, '^(.*):stock$')
+local prefix = root and string.match(root, '^(.*):%{ticket_type:%d+%}$')
+if root and not prefix and string.match(root, ':replay:[0-9a-f]+$') then
+    prefix = root
+end
+if not prefix or reservations ~= root .. ':reservations' or expiry ~= root .. ':expiry'
+    or requests ~= prefix .. ':requests' or maintenance ~= prefix .. ':maintenance' then
+    return redis.error_reply('ERR Inventory keys disagree with stock namespace')
+end
 if redis.call('EXISTS', maintenance) == 1 then
     return reply('MAINTENANCE')
 end

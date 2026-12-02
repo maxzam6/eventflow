@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db import transaction
@@ -11,7 +11,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from orders.models import OrderReleaseIntent, OrderStatus
-from orders.release_intents import persist_release
+from orders.release_intents import expire_orders, persist_release
 
 from . import services
 from .coordination import recovery_lock
@@ -48,6 +48,8 @@ class RebuildPlan:
     expired: list = field(default_factory=list)
     reconciled_expiries: int = 0
     releases: list = field(default_factory=list)
+    dispatches: list = field(default_factory=list)
+    rejected_releases: list = field(default_factory=list)
     pending_releases: int = 0
     pending: int = 0
     reconciled: dict = field(default_factory=dict)
@@ -130,9 +132,11 @@ def _build_plan(redis, using):
     plan.reconciled, plan.reconciled_expiries, released = _check_existing_redis(
         redis, requests, durable_reservations, now_ms, plan.stock, intents,
     )
-    plan.releases = [intents[reservation_id] for reservation_id in sorted(released)]
-    plan.pending_releases = sum(intent.status == OrderReleaseIntent.Status.PENDING for intent in intents.values())
-    plan.pending_releases -= len(plan.releases)
+    plan.pending_releases = sum(
+        intent.status != OrderReleaseIntent.Status.APPLIED for intent in intents.values()
+    )
+    # Preview surviving receipts without crediting stock. Confirmed recovery replays from the ledger.
+    plan.releases = [intents[rid] for rid in sorted(released)]
     plan.pending = sum(row.status == InventoryRequest.Status.PENDING for row in requests.values()) - len(plan.reconciled)
     for request_id, request in requests.items():
         result = plan.reconciled.get(request_id, request.result)
@@ -146,19 +150,33 @@ def _build_plan(redis, using):
 
     for reservation_id, (ticket, record) in durable_reservations.items():
         intent = intents.get(reservation_id)
-        if intent and (reservation_id in released or intent.status == OrderReleaseIntent.Status.APPLIED):
-            record.update(status=Reservation.Status.RELEASED, operation_id=str(intent.pk))
+        if intent and intent.status == OrderReleaseIntent.Status.APPLIED:
+            record["operation_id"] = str(intent.pk)
         deadline = record["expires_at_ms"]
-        if record["status"] == Reservation.Status.HELD and deadline <= now_ms:
+        if reservation_id in released:
+            # A verified receipt won before expiry. Restore its debit before replaying the credit.
+            record["status"] = Reservation.Status.HELD
+        elif record["status"] == Reservation.Status.HELD and deadline <= now_ms:
             record["status"] = Reservation.Status.EXPIRED
             plan.expired.append(UUID(reservation_id))
+        if intent and intent.status != OrderReleaseIntent.Status.APPLIED:
+            if record["status"] == Reservation.Status.HELD and intent.status == OrderReleaseIntent.Status.DISPATCHING:
+                plan.dispatches.append(intent)
+            elif record["status"] != Reservation.Status.HELD:
+                plan.rejected_releases.append(intent.pk)
         if record["status"] in (Reservation.Status.HELD, Reservation.Status.CONSUMED):
             plan.stock[ticket] -= record["quantity"]
         if record["status"] == Reservation.Status.HELD:
             plan.expiry[ticket][reservation_id] = deadline
         plan.reservations[ticket][reservation_id] = record
+    credits = defaultdict(int)
+    for intent in plan.dispatches:
+        reservation = intent.order.reservation
+        credits[reservation.ticket_type_id] += reservation.quantity
     for ticket, available in plan.stock.items():
-        if available < 0:
+        # Released stock may have been sold before the old debit was durably cleared.
+        # Only the private baseline may be negative. Publication follows verified replay.
+        if available + credits[ticket] < 0:
             raise RecoveryError(f"Durable and reconciled reservations exceed capacity for ticket type {ticket}")
         for reservation in plan.reservations[ticket].values():
             reservation["available"] = available
@@ -300,7 +318,9 @@ def _audit_ticket_indexes(redis, expected_reservations, confirmed_due, capacitie
                     or not 0 <= record["available"] <= capacities[ticket]
                 ):
                     raise RecoveryError(f"{context}: unproven release receipt")
-                if intent.status == OrderReleaseIntent.Status.PENDING:
+                if intent.status == OrderReleaseIntent.Status.PREPARED:
+                    raise RecoveryError(f"{context}: prepared operation has a release receipt")
+                if intent.status == OrderReleaseIntent.Status.DISPATCHING:
                     released.add(reservation_id)
             elif not _matches(record, expected_record):
                 if (
@@ -351,31 +371,97 @@ def _replace_inventory(redis, using):
     redis.set(gate, "rebuilding")
     with transaction.atomic(using=using):
         plan = _build_plan(redis, using)
+        _replay_dispatches(redis, plan)
         _write_plan(redis, plan, gate)
         _verify_plan(redis, plan)
         _persist_reconciled(plan, using)
         for intent in plan.releases:
             persist_release(intent, intent.order, intent.order.reservation, using)
         Reservation.objects.using(using).filter(pk__in=plan.expired).update(status=Reservation.Status.EXPIRED)
+        expire_orders(plan.expired, using)
+        OrderReleaseIntent.objects.using(using).filter(pk__in=plan.rejected_releases).update(
+            status=OrderReleaseIntent.Status.REJECTED, updated_at=timezone.now(),
+        )
         _mark_initialized(plan.stock, using)
     first_deadline = min((deadline for ticket in plan.expiry.values() for deadline in ticket.values()), default=0)
-    opened = redis.eval(OPEN_WRITES, 1, gate, first_deadline)
-    if opened == -1:
-        raise RecoveryError("Redis maintenance marker disappeared during recovery")
-    if opened != 1:
-        raise RecoveryError("A hold expired during verification. Rerun recovery to refresh the snapshot.")
-    control.filter(pk=1).update(writes_paused=False)
+    # The advisory lock still excludes PostgreSQL writers. Redis opens last.
+    try:
+        control.filter(pk=1).update(writes_paused=False)
+        opened = redis.eval(OPEN_WRITES, 1, gate, first_deadline)
+        if opened == -1:
+            raise RecoveryError("Redis maintenance marker disappeared during recovery")
+        if opened != 1:
+            raise RecoveryError("A hold expired during verification. Rerun recovery to refresh the snapshot.")
+    except BaseException:
+        # Restore both gates where reachable. A lost Redis reply may have executed DEL.
+        try:
+            control.filter(pk=1).update(writes_paused=True)
+        finally:
+            redis.set(gate, "rebuilding")
+        raise
     return plan.report()
+
+
+def _replay_dispatches(redis, plan):
+    """Run the unchanged release primitive on a private copy of each ledger debit."""
+    plan.releases.clear()
+    for intent in plan.dispatches:
+        reservation = intent.order.reservation
+        ticket, rid = reservation.ticket_type_id, str(reservation.pk)
+        record = plan.reservations[ticket][rid]
+        root = f"{services.PREFIX}:replay:{uuid4().hex}"
+        keys = [f"{root}:{part}" for part in ("stock", "reservations", "expiry", "requests", "maintenance")]
+        stock, reservations, expiry, _, _ = keys
+        deadline = record["expires_at_ms"]
+        expected = {
+            **record, "status": Reservation.Status.RELEASED.value,
+            "operation_id": str(intent.pk), "available": plan.stock[ticket] + reservation.quantity,
+        }
+
+        # Expiry bounds scratch-key lifetime if the process is terminated.
+        with redis.pipeline() as pipe:
+            pipe.set(stock, plan.stock[ticket], ex=300)
+            pipe.hset(reservations, rid, json.dumps(record))
+            pipe.expire(reservations, 300)
+            pipe.zadd(expiry, {rid: deadline})
+            pipe.expire(expiry, 300)
+            pipe.execute()
+        try:
+            receipt = json.loads(redis.eval(
+                services.SCRIPT, len(keys), *keys, "release", rid, str(intent.pk), reservation.quantity, deadline,
+            ))
+            with redis.pipeline(transaction=False) as pipe:
+                pipe.get(stock)
+                pipe.hget(reservations, rid)
+                pipe.zscore(expiry, rid)
+                count, stored, score = pipe.execute()
+            if (
+                receipt != expected or count != str(expected["available"]) or score is not None
+                or _json_object(stored, f"Release operation {intent.pk}") != expected
+            ):
+                raise RecoveryError(f"Release operation {intent.pk}: replay verification failed")
+        finally:
+            redis.unlink(stock, reservations, expiry)
+
+        plan.stock[ticket] = expected["available"]
+        plan.reservations[ticket][rid] = expected
+        plan.expiry[ticket].pop(rid)
+        plan.releases.append(intent)
+
+    for ticket, available in plan.stock.items():
+        for record in plan.reservations[ticket].values():
+            record["available"] = available
+    plan.pending_releases -= len(plan.releases) + len(plan.rejected_releases)
 
 
 def _write_plan(redis, plan, gate):
     keys = sorted(set(redis.scan_iter(match=f"{services.PREFIX}:*")) - {gate})
-    for offset in range(0, len(keys), BATCH_SIZE):
-        redis.unlink(*keys[offset:offset + BATCH_SIZE])
-
-    for ticket_id, available in plan.stock.items():
-        stock, reservations, expiry, _, _ = services.Inventory(ticket_id).keys
-        with redis.pipeline(transaction=False) as pipe:
+    # Publish the verified snapshot atomically so a killed client cannot leave a partial key set.
+    with redis.pipeline() as pipe:
+        for offset in range(0, len(keys), BATCH_SIZE):
+            pipe.unlink(*keys[offset:offset + BATCH_SIZE])
+        for ticket_id, available in plan.stock.items():
+            stock, reservations, expiry, _, _ = services.Inventory(ticket_id).keys
             if plan.reservations[ticket_id]:
                 pipe.hset(reservations, mapping={
                     key: json.dumps(value) for key, value in plan.reservations[ticket_id].items()
@@ -383,11 +469,11 @@ def _write_plan(redis, plan, gate):
             if plan.expiry[ticket_id]:
                 pipe.zadd(expiry, plan.expiry[ticket_id])
             pipe.set(stock, available)
-            pipe.execute()
-    requests = list(plan.requests)
-    for offset in range(0, len(requests), BATCH_SIZE):
-        batch = requests[offset:offset + BATCH_SIZE]
-        redis.hset(f"{services.PREFIX}:requests", mapping={key: plan.requests[key] for key in batch})
+        requests = list(plan.requests)
+        for offset in range(0, len(requests), BATCH_SIZE):
+            batch = requests[offset:offset + BATCH_SIZE]
+            pipe.hset(f"{services.PREFIX}:requests", mapping={key: plan.requests[key] for key in batch})
+        pipe.execute()
 
 
 def _verify_plan(redis, plan):

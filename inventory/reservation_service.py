@@ -5,6 +5,9 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import IntegrityError, transaction
 
+from orders.models import OrderReleaseIntent
+from orders.release_intents import expire_orders
+
 from waiting_room.services import InvalidCredential, WaitingRoom
 
 from .coordination import inventory_operation, inventory_transaction
@@ -119,8 +122,16 @@ def expire_reservation(reservation_id, *, using="default"):
 def _finish_reservation(reservation_id, operation, *, using):
     with inventory_transaction(using=using, durable=True):
         reservation = Reservation.objects.using(using).select_for_update().get(pk=reservation_id)
+        if reservation.status == Reservation.Status.EXPIRED:
+            expire_orders([reservation.pk], using)
         if reservation.status != Reservation.Status.HELD:
             return reservation.status
+
+        # An interrupted release might already have credited stock even if Redis again shows HELD.
+        if OrderReleaseIntent.objects.using(using).filter(
+            order__reservation_id=reservation.pk, status=OrderReleaseIntent.Status.DISPATCHING,
+        ).exists():
+            return "NOT_DUE" if operation == "expire" else "RELEASE_RECOVERY_REQUIRED"
 
         inventory = Inventory(reservation.ticket_type_id)
         finish = inventory.release if operation == "release" else inventory.expire
@@ -132,4 +143,6 @@ def _finish_reservation(reservation_id, operation, *, using):
         if status in (Reservation.Status.RELEASED, Reservation.Status.EXPIRED, Reservation.Status.CONSUMED):
             reservation.status = status
             reservation.save(update_fields=["status"], using=using)
+            if status == Reservation.Status.EXPIRED:
+                expire_orders([reservation.pk], using)
         return status
