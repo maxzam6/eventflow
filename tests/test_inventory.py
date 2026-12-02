@@ -132,6 +132,13 @@ def test_concurrent_reservations_never_oversell_or_duplicate(engine, same_reques
     assert engine.available() == 10 - expected
 
 
+def expire_hold(engine, hold, operation_id=None):
+    return engine.expire(
+        hold["reservation_id"], operation_id=operation_id or uuid4(),
+        quantity=hold["quantity"], expires_at_ms=hold["expires_at_ms"],
+    )
+
+
 def test_release_only_restores_once_and_removes_expiry(engine, redis_db):
     engine.initialize(10)
     held = reserve(engine, quantity=3)
@@ -139,7 +146,7 @@ def test_release_only_restores_once_and_removes_expiry(engine, redis_db):
     released = engine.release(ticket)
     assert released["status"] == "RELEASED"
     assert engine.release(ticket) == released
-    assert engine.expire(ticket) == released
+    assert expire_hold(engine, held) == released
     assert engine.available() == 10
     assert redis_db.zscore(engine.keys[2], ticket) is None
 
@@ -149,14 +156,15 @@ def test_expire_waits_for_redis_deadline_and_only_restores_once(engine, redis_db
     later = reserve(engine)
     held = reserve(engine, quantity=3, ttl_ms=500)
     ticket = held["reservation_id"]
-    assert engine.expire(later["reservation_id"]) == {"status": "NOT_DUE"}
+    assert expire_hold(engine, later) == {"status": "NOT_DUE"}
     deadline = monotonic() + 4
     while not engine.due_reservation_ids(limit=1) and monotonic() < deadline:
         sleep(0.025)
     assert engine.due_reservation_ids(limit=1) == [ticket]
-    expired = engine.expire(ticket)
+    operation_id = uuid4()
+    expired = expire_hold(engine, held, operation_id)
     assert expired["status"] == "EXPIRED"
-    assert engine.expire(ticket) == expired
+    assert expire_hold(engine, held, operation_id) == expired
     assert engine.release(ticket) == expired
     assert engine.available() == 9
     assert redis_db.zscore(engine.keys[2], ticket) is None
@@ -167,7 +175,7 @@ def test_consumed_reservation_never_restores_stock(engine, redis_db):
     held = reserve(engine, quantity=2, ttl_ms=1)
     ticket = held["reservation_id"]
     redis_db.hset(engine.keys[1], ticket, json.dumps({**held, "status": "CONSUMED"}))
-    assert engine.expire(ticket)["status"] == "CONSUMED"
+    assert expire_hold(engine, held)["status"] == "CONSUMED"
     assert engine.release(ticket)["status"] == "CONSUMED"
     assert engine.available() == 8
 
@@ -413,10 +421,10 @@ def test_rebuild_inventory_command_restores_redis_and_replays(redis_db, monkeypa
         assert Reservation.objects.get(pk=consumed["reservation_id"]).status == Reservation.Status.CONSUMED
         for _ in range(2):
             assert engine.release(consumed["reservation_id"])["status"] == Reservation.Status.CONSUMED
-            assert engine.expire(consumed["reservation_id"])["status"] == Reservation.Status.CONSUMED
+            assert expire_hold(engine, consumed)["status"] == Reservation.Status.CONSUMED
             assert release_reservation(consumed["reservation_id"]) == Reservation.Status.CONSUMED
             assert expire_reservation(consumed["reservation_id"]) == Reservation.Status.CONSUMED
-            assert engine.expire(released["reservation_id"])["status"] == Reservation.Status.RELEASED
+            assert expire_hold(engine, released)["status"] == Reservation.Status.RELEASED
             assert engine.release(past["reservation_id"])["status"] == Reservation.Status.EXPIRED
         assert engine.reserve(ids["held"], user_id=buyer.pk, quantity=3, ttl_ms=60_000) == held
         assert engine.reserve(ids["denied"], user_id=buyer.pk, quantity=10, ttl_ms=60_000) == denied
@@ -915,14 +923,20 @@ def test_interrupted_expiry_converges_without_double_credit(redis_db, monkeypatc
         wait_for_due(engine, other["reservation_id"])
         before = inventory_redis_snapshot(redis_db)
         plan = recovery.rebuild_inventory()
-        assert plan["reconciled_expiries"] == 1 and plan["expired_holds"] == 2
+        assert plan["reconciled_expiry_intents"] == 1 and plan["pending_expiry_intents"] == 1
+        assert plan["reconciled_expiries"] == 0 and plan["expired_holds"] == 1
         assert inventory_redis_snapshot(redis_db) == before
         assert Reservation.objects.get(pk=rid).status == "HELD"
-        assert recovery.rebuild_inventory(confirm=True) == plan
+        report = recovery.rebuild_inventory(confirm=True)
+        assert report["reconciled_expiry_intents"] == 1 and report["expired_holds"] == 2
+        assert report["pending_expiry_intents"] == 0
         assert not InventoryControl.objects.get(pk=1).writes_paused
         assert not redis_db.exists(engine.keys[4])
     else:
         assert expire_due_reservations() == 1
+        assert expire_reservation(rid) == "EXPIRY_RECOVERY_REQUIRED"
+        assert engine.available() == 10
+        assert recovery.rebuild_inventory(confirm=True)["reconciled_expiry_intents"] == 1
     assert expire_due_reservations() == 0
     assert expire_reservation(rid) == "EXPIRED"
     assert Reservation.objects.get(pk=rid).status == "EXPIRED"
@@ -939,9 +953,13 @@ def test_recovery_refuses_unproven_expiry(redis_db, fault):
     hold = journal_reserve(ticket, buyer, request_id, 2, ttl_ms=5)
     rid = hold["reservation_id"]
     wait_for_due(engine, rid)
-    terminal = engine.expire(rid)
+    terminal = expire_hold(engine, hold)
     assert terminal["status"] == "EXPIRED"
+    # The legacy failure scenarios intentionally use a receipt from before expiry intents.
+    terminal.pop("operation_id")
+    terminal.pop("operation_type")
     stock, reservations, expiry, requests, gate = engine.keys
+    redis_db.hset(reservations, rid, json.dumps(terminal))
     if fault == "no-receipt":
         redis_db.hdel(requests, str(request_id))
     elif fault == "quantity":

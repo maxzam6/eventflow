@@ -4,7 +4,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from inventory.coordination import inventory_operation, inventory_transaction
-from inventory.models import Reservation
+from inventory.models import Reservation, ReservationExpiryIntent
 from inventory.relation_checks import epoch_ms, request_relation_error
 from inventory.services import Inventory
 
@@ -46,6 +46,10 @@ def coordinate_release_intent(operation_id, *, using="default"):
             intent = intents.select_for_update().get(pk=recorded.pk)
             if intent.status != OrderReleaseIntent.Status.PREPARED:
                 return intent
+            if ReservationExpiryIntent.objects.using(using).filter(
+                reservation=reservation, status=ReservationExpiryIntent.Status.DISPATCHING,
+            ).exists():
+                return intent
             _require_pending_order(order)
             if request_relation_error(reservation.request, reservation):
                 raise ReleaseIntentConflict("Reservation ledger disagrees with the original request")
@@ -84,7 +88,7 @@ def _dispatch_release(intent, order, reservation, using):
         raise ReleaseIntentConflict("Redis release receipt disagrees with the reservation")
     if status == Reservation.Status.RELEASED and receipt.get("operation_id") == str(intent.pk):
         persist_release(intent, order, reservation, using)
-    elif status == Reservation.Status.EXPIRED:
+    elif status == Reservation.Status.EXPIRED and not receipt.get("operation_id"):
         reservation.status = status
         reservation.save(update_fields=["status"], using=using)
         expire_orders([reservation.pk], using)

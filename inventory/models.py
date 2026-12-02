@@ -64,6 +64,27 @@ class Reservation(models.Model):
         ]
 
 
+class ReservationExpiryIntent(models.Model):
+    class Status(models.TextChoices):
+        DISPATCHING = "DISPATCHING", "Dispatching"
+        APPLIED = "APPLIED", "Applied"
+        REJECTED = "REJECTED", "Rejected"
+
+    operation_id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    reservation = models.OneToOneField(Reservation, on_delete=models.PROTECT, related_name="expiry_intent")
+    status = models.CharField(max_length=11, choices=Status, default=Status.DISPATCHING)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(status__in=["DISPATCHING", "APPLIED", "REJECTED"]),
+                name="reservation_expiry_intent_status_valid",
+            ),
+        ]
+
+
 class InventoryRequest(models.Model):
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"

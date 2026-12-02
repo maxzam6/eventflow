@@ -275,7 +275,9 @@ def test_interrupted_expiry_synchronizes_order_and_rejects_intent(pending, redis
             expire_reservation(order.reservation_id)
     assert engine.available() == 10
     assert_state(order, intent, reservation="HELD", order_status=status, intent_status="PREPARED")
-    assert expire_reservation(order.reservation_id) == "EXPIRED"
+    assert expire_reservation(order.reservation_id) == "EXPIRY_RECOVERY_REQUIRED"
+    assert engine.available() == 10
+    assert recovery.rebuild_inventory(confirm=True)["reconciled_expiry_intents"] == 1
     assert expire_reservation(order.reservation_id) == "EXPIRED"
     assert engine.available() == 10
     expected = "EXPIRED" if status == "PENDING_PAYMENT" else status

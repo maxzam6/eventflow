@@ -83,8 +83,10 @@ class Inventory:
             return self._run("release", reservation_id)
         return self._run("release", reservation_id, str(UUID(str(operation_id))), quantity, expires_at_ms)
 
-    def expire(self, reservation_id: UUID) -> dict:
-        return self._run("expire", str(UUID(str(reservation_id))))
+    def expire(self, reservation_id: UUID, *, operation_id: UUID, quantity: int, expires_at_ms: int) -> dict:
+        return self._run(
+            "expire", str(UUID(str(reservation_id))), str(UUID(str(operation_id))), quantity, expires_at_ms,
+        )
 
     def due_reservation_ids(self, *, limit: int = 100) -> list[str]:
         if type(limit) is not int or not 1 <= limit <= 1000:

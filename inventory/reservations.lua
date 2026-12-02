@@ -116,11 +116,22 @@ if operation == 'inspect_hold' then
     reservation.expiry_score = tonumber(redis.call('ZSCORE', expiry, reservation_id) or '')
     return cjson.encode(reservation)
 end
-local operation_id = operation == 'release' and ARGV[3] or nil
+local operation_id = ARGV[3]
+local uuid_pattern = '^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$'
+if operation == 'expire' and (not operation_id or not string.match(operation_id, uuid_pattern)) then
+    return reply('EXPIRY_OPERATION_REQUIRED')
+end
 -- RELEASED, EXPIRED and CONSUMED are terminal. Only a HELD hold restores stock.
 if reservation.status ~= 'HELD' then
-    if operation_id and reservation.status == 'RELEASED' and reservation.operation_id ~= operation_id then
+    if operation == 'release' and operation_id and reservation.status == 'RELEASED'
+        and reservation.operation_id ~= operation_id then
         return reply('RELEASE_CONFLICT')
+    end
+    if operation == 'expire' and reservation.status == 'EXPIRED'
+        and (reservation.operation_id ~= operation_id or reservation.operation_type ~= 'EXPIRE'
+            or reservation.reservation_id ~= reservation_id or reservation.quantity ~= tonumber(ARGV[4])
+            or reservation.expires_at_ms ~= tonumber(ARGV[5])) then
+        return reply('EXPIRY_CONFLICT')
     end
     return stored
 end
@@ -135,6 +146,9 @@ if operation_id then
         return reply('INVALID_RESERVATION')
     end
     reservation.operation_id = operation_id
+    if operation == 'expire' then
+        reservation.operation_type = 'EXPIRE'
+    end
 end
 reservation.status = operation == 'expire' and 'EXPIRED' or 'RELEASED'
 reservation.available = available + reservation.quantity

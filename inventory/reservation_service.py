@@ -11,8 +11,8 @@ from orders.release_intents import expire_orders
 from waiting_room.services import InvalidCredential, WaitingRoom
 
 from .coordination import inventory_operation, inventory_transaction
-from .models import ADMISSION_SESSION_UNIQUE, InventoryRequest, Reservation, TicketType
-from .relation_checks import EPOCH
+from .models import ADMISSION_SESSION_UNIQUE, InventoryRequest, Reservation, ReservationExpiryIntent, TicketType
+from .relation_checks import EPOCH, epoch_ms
 from .services import MAX_QUANTITY, Inventory, InventoryUnavailable
 
 MAX_TICKET_ID = 2**63 - 1
@@ -111,34 +111,25 @@ def _coordinate_pending_request(recorded, *, using="default"):
     return result
 
 
+EXPIRY_RECOVERY_REQUIRED = "EXPIRY_RECOVERY_REQUIRED"
+
+
 def release_reservation(reservation_id, *, using="default"):
-    return _finish_reservation(reservation_id, "release", using=using)
-
-
-def expire_reservation(reservation_id, *, using="default"):
-    return _finish_reservation(reservation_id, "expire", using=using)
-
-
-def _finish_reservation(reservation_id, operation, *, using):
     with inventory_transaction(using=using, durable=True):
         reservation = Reservation.objects.using(using).select_for_update().get(pk=reservation_id)
         if reservation.status == Reservation.Status.EXPIRED:
             expire_orders([reservation.pk], using)
         if reservation.status != Reservation.Status.HELD:
             return reservation.status
+        if _expiry_dispatching(reservation.pk, using):
+            return EXPIRY_RECOVERY_REQUIRED
+        if _release_dispatching(reservation.pk, using):
+            return "RELEASE_RECOVERY_REQUIRED"
 
-        # An interrupted release might already have credited stock even if Redis again shows HELD.
-        if OrderReleaseIntent.objects.using(using).filter(
-            order__reservation_id=reservation.pk, status=OrderReleaseIntent.Status.DISPATCHING,
-        ).exists():
-            return "NOT_DUE" if operation == "expire" else "RELEASE_RECOVERY_REQUIRED"
-
-        inventory = Inventory(reservation.ticket_type_id)
-        finish = inventory.release if operation == "release" else inventory.expire
-        result = finish(reservation.pk)
+        result = Inventory(reservation.ticket_type_id).release(reservation.pk)
         status = result["status"]
-        # An operation-tagged release must commit with its order and intent.
-        if status == Reservation.Status.RELEASED and result.get("operation_id"):
+        # Tagged results must commit with the intent that owns the terminal transition.
+        if result.get("operation_id"):
             return status
         if status in (Reservation.Status.RELEASED, Reservation.Status.EXPIRED, Reservation.Status.CONSUMED):
             reservation.status = status
@@ -146,3 +137,69 @@ def _finish_reservation(reservation_id, operation, *, using):
             if status == Reservation.Status.EXPIRED:
                 expire_orders([reservation.pk], using)
         return status
+
+
+def _expiry_dispatching(reservation_id, using):
+    return ReservationExpiryIntent.objects.using(using).filter(
+        reservation_id=reservation_id, status=ReservationExpiryIntent.Status.DISPATCHING,
+    ).exists()
+
+
+def _release_dispatching(reservation_id, using):
+    return OrderReleaseIntent.objects.using(using).filter(
+        order__reservation_id=reservation_id, status=OrderReleaseIntent.Status.DISPATCHING,
+    ).exists()
+
+
+def expire_reservation(reservation_id, *, using="default"):
+    reservations = Reservation.objects.using(using)
+    intents = ReservationExpiryIntent.objects.using(using)
+    # Keep the session lock across both transactions and the Redis operation.
+    with inventory_operation(using=using):
+        with transaction.atomic(using=using, durable=True):
+            reservation = reservations.select_for_update().get(pk=reservation_id)
+            if reservation.status == Reservation.Status.EXPIRED:
+                expire_orders([reservation.pk], using)
+            if reservation.status != Reservation.Status.HELD:
+                return reservation.status
+            if _release_dispatching(reservation.pk, using):
+                return "NOT_DUE"
+            if intents.filter(reservation=reservation).exists():
+                return EXPIRY_RECOVERY_REQUIRED
+
+            inventory = Inventory(reservation.ticket_type_id)
+            live = inventory.inspect_hold(reservation.pk)
+            deadline = epoch_ms(reservation.expires_at)
+            identity = {
+                "reservation_id": str(reservation.pk), "quantity": reservation.quantity,
+                "expires_at_ms": deadline,
+            }
+            if not _matches_expiry(live, {
+                **identity, "status": "HELD", "expiry_score": deadline,
+            }) or type(live.get("now_ms")) is not int:
+                return EXPIRY_RECOVERY_REQUIRED
+            if live["now_ms"] < deadline:
+                return "NOT_DUE"
+            intent = intents.create(reservation=reservation)
+
+        with transaction.atomic(using=using, durable=True):
+            reservation = reservations.select_for_update().get(pk=reservation_id)
+            if reservation.status != Reservation.Status.HELD:
+                return EXPIRY_RECOVERY_REQUIRED
+            result = inventory.expire(
+                reservation.pk, operation_id=intent.pk, quantity=reservation.quantity, expires_at_ms=deadline,
+            )
+            if not _matches_expiry(result, {
+                **identity, "status": "EXPIRED", "operation_id": str(intent.pk), "operation_type": "EXPIRE",
+            }):
+                return EXPIRY_RECOVERY_REQUIRED
+            reservation.status = Reservation.Status.EXPIRED
+            reservation.save(update_fields=["status"], using=using)
+            expire_orders([reservation.pk], using)
+            intent.status = ReservationExpiryIntent.Status.APPLIED
+            intent.save(update_fields=["status", "updated_at"], using=using)
+            return reservation.status
+
+
+def _matches_expiry(record, expected):
+    return all(type(record.get(key)) is type(value) and record[key] == value for key, value in expected.items())
