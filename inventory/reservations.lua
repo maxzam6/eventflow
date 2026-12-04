@@ -145,6 +145,16 @@ if operation_id then
         or reservation.expires_at_ms ~= tonumber(ARGV[5]) or tonumber(expiry_score) ~= reservation.expires_at_ms then
         return reply('INVALID_RESERVATION')
     end
+    if operation == 'release' then
+        local now_ms = redis_ms()
+        if now_ms >= reservation.expires_at_ms then
+            return reply('DEADLINE_PASSED', {
+                reservation_id = reservation_id, quantity = reservation.quantity,
+                expires_at_ms = reservation.expires_at_ms, expiry_score = tonumber(expiry_score), now_ms = now_ms,
+            })
+        end
+        reservation.release_decision_at_ms = now_ms
+    end
     reservation.operation_id = operation_id
     if operation == 'expire' then
         reservation.operation_type = 'EXPIRE'

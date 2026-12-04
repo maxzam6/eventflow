@@ -8,6 +8,11 @@ def epoch_ms(value):
     return (value - EPOCH) // timedelta(milliseconds=1)
 
 
+def valid_release_decision(receipt, deadline):
+    decision = receipt.get("release_decision_at_ms")
+    return type(decision) is int and 0 <= decision < deadline
+
+
 def original_result_error(result, quantity):
     if not isinstance(result, dict) or result.get("status") not in ("HELD", "INSUFFICIENT_STOCK"):
         return "invalid original result status"

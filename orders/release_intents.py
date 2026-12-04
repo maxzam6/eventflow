@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from uuid import UUID
 
 from django.db import transaction
@@ -5,7 +6,7 @@ from django.utils import timezone
 
 from inventory.coordination import inventory_operation, inventory_transaction
 from inventory.models import Reservation, ReservationExpiryIntent
-from inventory.relation_checks import epoch_ms, request_relation_error
+from inventory.relation_checks import epoch_ms, request_relation_error, valid_release_decision
 from inventory.services import Inventory
 
 from .models import Order, OrderReleaseIntent, OrderStatus
@@ -13,6 +14,18 @@ from .models import Order, OrderReleaseIntent, OrderStatus
 
 class ReleaseIntentConflict(Exception):
     pass
+
+
+class ReleaseExpiryIncomplete(Exception):
+    def __init__(self, status):
+        super().__init__(f"Expiry handoff did not confirm an expired reservation: {status}")
+        self.status = status
+
+
+@dataclass(frozen=True)
+class ReleaseExpiryCompleted:
+    intent: OrderReleaseIntent
+    status = Reservation.Status.EXPIRED
 
 
 def record_release_intent(order_id, operation_id, *, using="default"):
@@ -33,12 +46,20 @@ def record_release_intent(order_id, operation_id, *, using="default"):
 
 
 def coordinate_release_intent(operation_id, *, using="default"):
-    """Dispatch once. Uncertain operations are replayed only by inventory recovery."""
-    intents = OrderReleaseIntent.objects.using(using)
-    recorded = intents.get(pk=operation_id)
-    if recorded.status != OrderReleaseIntent.Status.PREPARED:
-        return recorded
+    """Dispatch once and advance deadline rejections through the existing expiry service."""
+    intent = OrderReleaseIntent.objects.using(using).get(pk=operation_id)
+    if intent.status == OrderReleaseIntent.Status.PREPARED:
+        intent = _dispatch_prepared_release(intent, using)
+    if (
+        intent.status == OrderReleaseIntent.Status.REJECTED
+        and intent.rejection_reason == OrderReleaseIntent.RejectionReason.DEADLINE_PASSED
+    ):
+        return _complete_expiry_handoff(intent, using)
+    return intent
 
+
+def _dispatch_prepared_release(recorded, using):
+    intents = OrderReleaseIntent.objects.using(using)
     # A session lock spans both commits so recovery cannot mistake a live dispatch for an interrupted one.
     with inventory_operation(using=using):
         with transaction.atomic(using=using, durable=True):
@@ -68,25 +89,51 @@ def coordinate_release_intent(operation_id, *, using="default"):
             return _dispatch_release(intent, order, reservation, using)
 
 
+def _complete_expiry_handoff(intent, using):
+    # Enter the expiry service only after the release transaction and session lock end.
+    from inventory.reservation_service import expire_reservation
+
+    order = Order.objects.using(using).select_related("reservation").get(pk=intent.order_id)
+    status = order.reservation.status
+    if status == Reservation.Status.HELD:
+        status = expire_reservation(order.reservation_id, using=using)
+        if status == Reservation.Status.EXPIRED:
+            order.refresh_from_db(fields=["status"])
+    if status != Reservation.Status.EXPIRED:
+        raise ReleaseExpiryIncomplete(status)
+    if order.status != OrderStatus.EXPIRED:
+        raise ReleaseExpiryIncomplete(order.status)
+    return ReleaseExpiryCompleted(intent)
+
+
 def _dispatch_release(intent, order, reservation, using):
     _require_pending_order(order)
     if intent.status != OrderReleaseIntent.Status.DISPATCHING or reservation.status != Reservation.Status.HELD:
         raise ReleaseIntentConflict("Dispatch no longer owns a held reservation")
     engine = Inventory(reservation.ticket_type_id)
+    deadline = epoch_ms(reservation.expires_at)
     receipt = engine.release(
-        reservation.pk, operation_id=intent.pk, quantity=reservation.quantity,
-        expires_at_ms=epoch_ms(reservation.expires_at),
+        reservation.pk, operation_id=intent.pk, quantity=reservation.quantity, expires_at_ms=deadline,
     )
-    if receipt["status"] == "RELEASE_CONFLICT":
-        return _reject(intent, using)
     status = receipt["status"]
-    if (
-        receipt.get("reservation_id") != str(reservation.pk) or receipt.get("quantity") != reservation.quantity
-        or receipt.get("expires_at_ms") != epoch_ms(reservation.expires_at)
-        or reservation.status not in (Reservation.Status.HELD, status)
-    ):
+    if status == "RELEASE_CONFLICT":
+        return _reject(intent, using)
+    identity = {
+        "reservation_id": str(reservation.pk), "quantity": reservation.quantity, "expires_at_ms": deadline,
+    }
+    if any(type(receipt.get(key)) is not type(value) or receipt[key] != value for key, value in identity.items()):
         raise ReleaseIntentConflict("Redis release receipt disagrees with the reservation")
+    if status == "DEADLINE_PASSED":
+        now_ms = receipt.get("now_ms")
+        score = receipt.get("expiry_score")
+        if type(now_ms) is not int or now_ms < deadline or type(score) is not int or score != deadline:
+            raise ReleaseIntentConflict("Redis did not confirm the reservation deadline passed")
+        if "operation_id" in receipt:
+            raise ReleaseIntentConflict("Redis deadline reply unexpectedly contains an operation ID")
+        return _reject(intent, using, reason=OrderReleaseIntent.RejectionReason.DEADLINE_PASSED)
     if status == Reservation.Status.RELEASED and receipt.get("operation_id") == str(intent.pk):
+        if not valid_release_decision(receipt, deadline):
+            raise ReleaseIntentConflict("Redis release receipt lacks valid deadline evidence")
         persist_release(intent, order, reservation, using)
     elif status == Reservation.Status.EXPIRED and not receipt.get("operation_id"):
         reservation.status = status
@@ -96,7 +143,7 @@ def _dispatch_release(intent, order, reservation, using):
     elif status == Reservation.Status.CONSUMED:
         reservation.status = status
         reservation.save(update_fields=["status"], using=using)
-        return _reject(intent, using)
+        _reject(intent, using)
     else:
         raise ReleaseIntentConflict("Redis did not confirm a terminal result")
     return intent
@@ -138,7 +185,8 @@ def _require_pending_order(order):
         raise ReleaseIntentConflict("Order cannot release its reservation")
 
 
-def _reject(intent, using):
+def _reject(intent, using, *, reason=None):
     intent.status = OrderReleaseIntent.Status.REJECTED
-    intent.save(update_fields=["status", "updated_at"], using=using)
+    intent.rejection_reason = reason
+    intent.save(update_fields=["status", "rejection_reason", "updated_at"], using=using)
     return intent

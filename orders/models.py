@@ -50,9 +50,13 @@ class OrderReleaseIntent(models.Model):
         APPLIED = "APPLIED", "Applied"
         REJECTED = "REJECTED", "Rejected"
 
+    class RejectionReason(models.TextChoices):
+        DEADLINE_PASSED = "DEADLINE_PASSED", "Reservation deadline passed"
+
     operation_id = models.UUIDField(primary_key=True, editable=False)
     order = models.OneToOneField(Order, on_delete=models.PROTECT, related_name="release_intent")
     status = models.CharField(max_length=11, choices=Status, default=Status.PREPARED)
+    rejection_reason = models.CharField(max_length=15, choices=RejectionReason, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
