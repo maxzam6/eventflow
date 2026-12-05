@@ -178,8 +178,10 @@ def _cancellation_result(order, reservation, intent):
     operation_id = intent.pk if intent is not None else None
 
     if order.status == OrderStatus.CANCELLED:
-        if reservation.status != Reservation.Status.RELEASED or (
-            intent is not None and intent.status != OrderReleaseIntent.Status.APPLIED
+        if (
+            reservation.status != Reservation.Status.RELEASED
+            or intent is None
+            or intent.status != OrderReleaseIntent.Status.APPLIED
         ):
             raise OrderError("ORDER_CANCELLATION_CONFLICT")
         return OrderCancellationResult(OrderCancellationStatus.CANCELLED, order.pk, operation_id)

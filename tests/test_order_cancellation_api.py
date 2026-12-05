@@ -96,6 +96,25 @@ def test_cancel_and_replay_return_owned_cancelled_order_and_original_uuid(client
     assert inventory_redis_snapshot(redis_db) == snapshot
 
 
+def test_cancelled_order_without_release_intent_is_a_conflict(client, checkout, redis_db, monkeypatch):
+    engine, _, order = checkout
+    assert reservation_service.release_reservation(order.reservation_id) == "RELEASED"
+    Order.objects.filter(pk=order.pk).update(status="CANCELLED")
+    before = inventory_redis_snapshot(redis_db)
+
+    def unexpected_release(*args, **kwargs):
+        pytest.fail("An inconsistent cancellation must not release inventory again")
+
+    monkeypatch.setattr(services.Inventory, "release", unexpected_release)
+    _assert_response(_post_cancel(client, order), 409, {"code": "ORDER_CANCELLATION_CONFLICT"})
+
+    order.refresh_from_db()
+    assert (order.status, order.reservation.status) == ("CANCELLED", "RELEASED")
+    assert not OrderReleaseIntent.objects.filter(order=order).exists()
+    assert inventory_redis_snapshot(redis_db) == before
+    assert engine.available() == 10
+
+
 @pytest.mark.parametrize("already_expired", [False, True])
 def test_expiry_returns_conflict_and_never_cancellation(client, checkout, redis_db, already_expired):
     engine, _, order = checkout
