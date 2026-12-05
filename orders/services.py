@@ -1,7 +1,10 @@
+from dataclasses import dataclass
 from datetime import timedelta
+from enum import StrEnum
+from uuid import UUID
 
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, OperationalError
 from django.utils import timezone
 
@@ -11,6 +14,14 @@ from purchases.models import PurchaseRequest
 from purchases.services import PurchaseError, _verify_live_hold
 
 from .models import BLOCKING_ORDER, SINGLE_ACTIVE_ORDER, Order, OrderReleaseIntent, OrderStatus
+from .release_intents import (
+    ReleaseExpiryCompleted,
+    ReleaseIntentConflict,
+    _create_release_intent,
+    _lock_order,
+    coordinate_release_intent,
+    expire_orders,
+)
 
 PURCHASE_ORDER_UNIQUE = "orders_order_purchase_request_id_key"
 
@@ -78,6 +89,108 @@ def create_order(request_id, *, user_id, idempotency_key=None):
         raise OrderError(error.code, error.http_status) from None
 
     return order, True
+
+
+class OrderCancellationStatus(StrEnum):
+    CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
+    PENDING = "PENDING"
+
+
+@dataclass(frozen=True)
+class OrderCancellationResult:
+    status: OrderCancellationStatus
+    order_id: UUID
+    operation_id: UUID | None
+
+
+def cancel_order(order_id, user_id, using="default") -> OrderCancellationResult:
+    """Cancel an owned order through its single durable release intent."""
+    orders = Order.objects.using(using).filter(
+        purchase_request__user_id=user_id, reservation__user_id=user_id,
+    )
+    try:
+        with inventory_transaction(using=using, durable=True):
+            try:
+                reservation, order = _lock_order(order_id, using, orders=orders)
+            except (Order.DoesNotExist, ValidationError):
+                raise OrderError("ORDER_NOT_FOUND", 404) from None
+
+            intent = OrderReleaseIntent.objects.using(using).select_for_update().filter(order=order).first()
+            if (
+                order.status == OrderStatus.PENDING_PAYMENT and order.paid_at is None
+                and reservation.status == Reservation.Status.EXPIRED
+            ):
+                if intent is not None and intent.status in (
+                    OrderReleaseIntent.Status.APPLIED, OrderReleaseIntent.Status.DISPATCHING,
+                ):
+                    raise OrderError("ORDER_CANCELLATION_CONFLICT")
+                expire_orders([reservation.pk], using)
+                order.refresh_from_db(fields=["status"])
+                if intent is not None:
+                    intent.refresh_from_db(fields=["status"])
+
+            result = _cancellation_result(order, reservation, intent)
+            if result is not None:
+                return result
+            if intent is None:
+                intent = _create_release_intent(order, reservation, using)
+
+        outcome = coordinate_release_intent(intent.pk, using=using)
+    except ReleaseIntentConflict:
+        raise OrderError("ORDER_CANCELLATION_CONFLICT") from None
+
+    # Read all three durable states in one query, including a concurrent worker's commit.
+    current = orders.select_related("reservation", "release_intent").filter(pk=order.pk).first()
+    confirmed = getattr(current, "release_intent", None)
+    if confirmed is None or confirmed.pk != intent.pk:
+        raise OrderError("ORDER_CANCELLATION_CONFLICT")
+    result = _cancellation_result(current, current.reservation, confirmed)
+    if outcome.status == OrderReleaseIntent.Status.APPLIED and (
+        result is None or result.status != OrderCancellationStatus.CANCELLED
+    ):
+        raise OrderError("ORDER_CANCELLATION_CONFLICT")
+    if isinstance(outcome, ReleaseExpiryCompleted) and (
+        result is None or result.status != OrderCancellationStatus.EXPIRED
+    ):
+        raise OrderError("ORDER_CANCELLATION_CONFLICT")
+    if result is not None:
+        return result
+    return OrderCancellationResult(OrderCancellationStatus.PENDING, order.pk, intent.pk)
+
+
+def _cancellation_result(order, reservation, intent):
+    """Return a verified terminal result, or leave a held reservation for coordination."""
+    if order.paid_at is not None or order.status not in (
+        OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, OrderStatus.EXPIRED,
+    ):
+        raise OrderError("ORDER_NOT_CANCELLABLE")
+    operation_id = intent.pk if intent is not None else None
+
+    if order.status == OrderStatus.CANCELLED:
+        if reservation.status != Reservation.Status.RELEASED or (
+            intent is not None and intent.status != OrderReleaseIntent.Status.APPLIED
+        ):
+            raise OrderError("ORDER_CANCELLATION_CONFLICT")
+        return OrderCancellationResult(OrderCancellationStatus.CANCELLED, order.pk, operation_id)
+    if order.status == OrderStatus.EXPIRED:
+        if reservation.status != Reservation.Status.EXPIRED or (
+            intent is not None and intent.status != OrderReleaseIntent.Status.REJECTED
+        ):
+            raise OrderError("ORDER_CANCELLATION_CONFLICT")
+        return OrderCancellationResult(OrderCancellationStatus.EXPIRED, order.pk, operation_id)
+
+    if reservation.status != Reservation.Status.HELD:
+        raise OrderError("ORDER_CANCELLATION_CONFLICT")
+    if intent is None or intent.status in (
+        OrderReleaseIntent.Status.PREPARED, OrderReleaseIntent.Status.DISPATCHING,
+    ):
+        return None
+    if intent.status == OrderReleaseIntent.Status.REJECTED:
+        if intent.rejection_reason == OrderReleaseIntent.RejectionReason.DEADLINE_PASSED:
+            return None
+        raise OrderError("ORDER_CANCELLATION_REJECTED")
+    raise OrderError("ORDER_CANCELLATION_CONFLICT")
 
 
 def _find_order(request_id, key):

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from django.db import transaction
 from django.utils import timezone
@@ -39,10 +39,17 @@ def record_release_intent(order_id, operation_id, *, using="default"):
             if existing.pk != operation_id:
                 raise ReleaseIntentConflict("An intent already belongs to this order")
             return existing
-        _require_pending_order(order)
-        if reservation.status != Reservation.Status.HELD or request_relation_error(reservation.request, reservation):
-            raise ReleaseIntentConflict("Reservation cannot start a release")
-        return intents.create(operation_id=operation_id, order=order)
+        return _create_release_intent(order, reservation, using, operation_id=operation_id)
+
+
+def _create_release_intent(order, reservation, using, *, operation_id=None):
+    """Create an intent while the caller holds the reservation and order locks."""
+    _require_pending_order(order)
+    if reservation.status != Reservation.Status.HELD or request_relation_error(reservation.request, reservation):
+        raise ReleaseIntentConflict("Reservation cannot start a release")
+    return OrderReleaseIntent.objects.using(using).create(
+        operation_id=uuid4() if operation_id is None else operation_id, order=order,
+    )
 
 
 def coordinate_release_intent(operation_id, *, using="default"):
@@ -172,12 +179,13 @@ def expire_orders(reservation_ids, using):
     ).update(status=OrderReleaseIntent.Status.REJECTED, updated_at=timezone.now())
 
 
-def _lock_order(order_id, using):
-    orders = Order.objects.using(using)
+def _lock_order(order_id, using, *, orders=None):
+    if orders is None:
+        orders = Order.objects.using(using)
     reservation = Reservation.objects.using(using).select_for_update().get(
         pk=orders.values_list("reservation_id", flat=True).get(pk=order_id),
     )
-    return reservation, orders.select_for_update().get(pk=order_id)
+    return reservation, orders.select_for_update(of=("self",)).get(pk=order_id)
 
 
 def _require_pending_order(order):
