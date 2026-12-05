@@ -17,9 +17,10 @@ class ReleaseIntentConflict(Exception):
 
 
 class ReleaseExpiryIncomplete(Exception):
-    def __init__(self, status):
+    def __init__(self, status, *, operation_id=None):
         super().__init__(f"Expiry handoff did not confirm an expired reservation: {status}")
         self.status = status
+        self.operation_id = operation_id
 
 
 @dataclass(frozen=True)
@@ -107,9 +108,9 @@ def _complete_expiry_handoff(intent, using):
         if status == Reservation.Status.EXPIRED:
             order.refresh_from_db(fields=["status"])
     if status != Reservation.Status.EXPIRED:
-        raise ReleaseExpiryIncomplete(status)
+        raise ReleaseExpiryIncomplete(status, operation_id=intent.pk)
     if order.status != OrderStatus.EXPIRED:
-        raise ReleaseExpiryIncomplete(order.status)
+        raise ReleaseExpiryIncomplete(order.status, operation_id=intent.pk)
     return ReleaseExpiryCompleted(intent)
 
 

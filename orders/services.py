@@ -33,6 +33,12 @@ class OrderError(Exception):
         self.http_status = http_status
 
 
+class OrderCancellationDenied(OrderError):
+    def __init__(self, reason):
+        super().__init__("ORDER_NOT_CANCELLABLE")
+        self.reason = reason
+
+
 def create_order(request_id, *, user_id, idempotency_key=None):
     purchases = PurchaseRequest.objects.filter(pk=request_id, user_id=user_id)
     purchase = purchases.first()
@@ -161,9 +167,13 @@ def cancel_order(order_id, user_id, using="default") -> OrderCancellationResult:
 
 def _cancellation_result(order, reservation, intent):
     """Return a verified terminal result, or leave a held reservation for coordination."""
-    if order.paid_at is not None or order.status not in (
-        OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, OrderStatus.EXPIRED,
-    ):
+    if order.paid_at is not None or order.status == OrderStatus.PAID:
+        raise OrderCancellationDenied("ORDER_ALREADY_PAID")
+    if order.status == OrderStatus.RECONCILING:
+        raise OrderCancellationDenied("ORDER_RECONCILING")
+    if order.status == OrderStatus.SUPERSEDED:
+        raise OrderCancellationDenied("ORDER_SUPERSEDED")
+    if order.status not in (OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED, OrderStatus.EXPIRED):
         raise OrderError("ORDER_NOT_CANCELLABLE")
     operation_id = intent.pk if intent is not None else None
 

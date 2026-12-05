@@ -1,8 +1,9 @@
+import logging
 from uuid import UUID
 
 from django.db import DatabaseError
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.exceptions import NotAuthenticated, ParseError
+from rest_framework.exceptions import NotAuthenticated, ParseError, UnsupportedMediaType
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.parsers import JSONParser
 from rest_framework.permissions import IsAuthenticated
@@ -13,8 +14,11 @@ from rest_framework.views import APIView
 from inventory.coordination import InventoryPaused
 from inventory.services import InventoryUnavailable
 
-from .models import Order
-from .services import OrderError, create_order
+from .models import Order, OrderStatus
+from .release_intents import ReleaseExpiryIncomplete
+from .services import OrderCancellationDenied, OrderCancellationStatus, OrderError, cancel_order, create_order
+
+logger = logging.getLogger(__name__)
 
 
 class OrdersView(APIView):
@@ -65,6 +69,55 @@ class CreateOrderView(OrdersView):
         except InventoryUnavailable:
             return Response({"code": "INVENTORY_UNAVAILABLE"}, status=503)
         return Response(_order_data(order), status=201 if created else 200)
+
+
+class CancelOrderView(OrdersView):
+    def post(self, request, order_id):
+        if request.stream is None or request.data != {}:
+            return Response({"code": "INVALID_REQUEST"}, status=400)
+
+        result = cancel_order(order_id, user_id=request.user.pk)
+        operation_id = str(result.operation_id) if result.operation_id is not None else None
+        if result.status == OrderCancellationStatus.CANCELLED:
+            order = self.owned_orders(request).filter(pk=order_id, reservation__user_id=request.user.pk).first()
+            if order is None:
+                return Response({"code": "ORDER_NOT_FOUND"}, status=404)
+            if order.status != OrderStatus.CANCELLED:
+                return Response({"code": "ORDER_CANCELLATION_CONFLICT"}, status=409)
+            return Response({"code": "CANCELLED", "order": _order_data(order), "operation_id": operation_id})
+
+        identifiers = {"order_id": str(result.order_id), "operation_id": operation_id}
+        if result.status == OrderCancellationStatus.EXPIRED:
+            return Response({"code": "ORDER_EXPIRED", **identifiers}, status=409)
+        if result.status == OrderCancellationStatus.PENDING:
+            return Response({"code": "ORDER_TRANSITION_PENDING", **identifiers}, status=202)
+        raise RuntimeError("Unexpected order cancellation result")
+
+    def handle_exception(self, exc):
+        if isinstance(exc, OrderCancellationDenied):
+            return Response({"code": exc.reason}, status=exc.http_status)
+        if isinstance(exc, OrderError):
+            return Response({"code": exc.code}, status=exc.http_status)
+        if isinstance(exc, InventoryPaused):
+            return Response({"code": "INVENTORY_PAUSED"}, status=503)
+        if isinstance(exc, InventoryUnavailable):
+            return Response({"code": "INVENTORY_UNAVAILABLE"}, status=503)
+        if isinstance(exc, ReleaseExpiryIncomplete):
+            if exc.status in ("NOT_DUE", OrderStatus.PENDING_PAYMENT):
+                return Response({
+                    "code": "ORDER_TRANSITION_PENDING",
+                    "order_id": str(self.kwargs["order_id"]),
+                    "operation_id": str(exc.operation_id) if exc.operation_id is not None else None,
+                }, status=202)
+            return Response({"code": "INVENTORY_RECOVERY_REQUIRED"}, status=503)
+        if isinstance(exc, UnsupportedMediaType):
+            return Response({"code": "INVALID_REQUEST"}, status=400)
+        try:
+            return super().handle_exception(exc)
+        except Exception:
+            # Keep unexpected failures visible in logs and apply the same cache policy to their 500 response.
+            logger.exception("Unexpected order cancellation failure")
+            return Response({"code": "INTERNAL_ERROR"}, status=500)
 
 
 class OrderPagination(LimitOffsetPagination):
