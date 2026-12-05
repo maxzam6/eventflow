@@ -16,7 +16,7 @@ from inventory.tasks import expire_due_reservations
 from orders import release_intents, services as order_services
 from orders.models import Order, OrderReleaseIntent
 from orders.release_intents import ReleaseExpiryIncomplete, record_release_intent
-from orders.services import OrderCancellationResult, OrderError, cancel_order, create_order
+from orders.services import OrderCancellationResult, OrderCancellationStatus, OrderError, cancel_order, create_order
 from test_inventory import disable_broker_publish, inventory_redis_snapshot, redis_db
 from test_orders import open_checkout
 from test_release_intents import _set_test_deadline
@@ -204,6 +204,41 @@ def test_pending_order_with_expired_reservation_syncs_without_redis_write(checko
     _assert_expired(engine, order)
     assert not OrderReleaseIntent.objects.exists()
     assert inventory_redis_snapshot(redis_db) == before
+
+
+def test_expired_reservation_rejects_prepared_cancellation_intent(checkout, redis_db, monkeypatch):
+    engine, buyer, order = checkout
+    _set_test_deadline(engine, order, redis_db, offset_ms=-1_000)
+    assert reservation_service.expire_reservation(order.reservation_id) == "EXPIRED"
+    _assert_expired(engine, order)
+
+    # Simulate a historical order and intent left behind after inventory expired.
+    Order.objects.filter(pk=order.pk).update(status="PENDING_PAYMENT")
+    operation_id = uuid4()
+    intent = OrderReleaseIntent.objects.create(
+        operation_id=operation_id, order=order, status=OrderReleaseIntent.Status.PREPARED,
+    )
+    before = inventory_redis_snapshot(redis_db)
+    models = (Order, Reservation, OrderReleaseIntent, ReservationExpiryIntent)
+    record_counts = tuple(model.objects.count() for model in models)
+
+    def unexpected_inventory_operation(*args, **kwargs):
+        pytest.fail("Reconciling a confirmed expiry must not call Redis")
+
+    expected = OrderCancellationResult(OrderCancellationStatus.EXPIRED, order.pk, operation_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(services.Inventory, "release", unexpected_inventory_operation)
+        patch.setattr(services.Inventory, "_run", unexpected_inventory_operation)
+        for _ in range(2):
+            assert cancel_order(order.pk, buyer) == expected
+            order.refresh_from_db()
+            intent.refresh_from_db()
+            assert (order.status, order.reservation.status, intent.status) == ("EXPIRED", "EXPIRED", "REJECTED")
+            assert _intent_for(order).pk == operation_id
+            assert tuple(model.objects.count() for model in models) == record_counts
+            assert inventory_redis_snapshot(redis_db) == before
+
+    _assert_expired(engine, order)
 
 
 def test_unavailable_redis_leaves_dispatching_and_retry_pending(checkout, redis_db):
