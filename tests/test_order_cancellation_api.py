@@ -11,6 +11,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from inventory import recovery, reservation_service, services
+from inventory.coordination import InventoryPaused
 from inventory.models import InventoryControl, Reservation, ReservationExpiryIntent
 from orders import views
 from orders.models import Order, OrderReleaseIntent
@@ -264,7 +265,55 @@ def test_paused_inventory_returns_unavailable_without_an_intent(client, checkout
     assert inventory_redis_snapshot(redis_db) == before
 
 
-def test_database_error_after_redis_release_does_not_report_success(client, checkout, monkeypatch):
+def _recover_interrupted_cancellation(client, engine, order, intent, redis_db, monkeypatch, *, stock_credited):
+    before = inventory_redis_snapshot(redis_db)
+    gate = engine.keys[4]
+    original_receipt = engine.inspect_hold(order.reservation_id)
+    _assert_response(_post_cancel(client, order), 202, {
+        "code": "ORDER_TRANSITION_PENDING", "order_id": str(order.pk), "operation_id": str(intent.pk),
+    })
+    preview = recovery.rebuild_inventory()
+    assert preview["pending_releases"] == 1
+    assert preview["reconciled_releases"] == int(stock_credited)
+    assert preview["available_by_ticket_type"][engine.ticket_type_id] == 8
+    assert _assert_dispatching(engine, order, stock_credited=stock_credited).pk == intent.pk
+    assert inventory_redis_snapshot(redis_db) == before
+    assert not InventoryControl.objects.filter(writes_paused=True).exists()
+    assert redis_db.get(gate) is None
+
+    verify = recovery._verify_plan
+    verified = []
+
+    def verify_with_gates(redis, plan):
+        assert InventoryControl.objects.get(pk=1).writes_paused
+        assert redis.get(gate) == "rebuilding"
+        with pytest.raises(InventoryPaused):
+            engine.available()
+        verify(redis, plan)
+        verified.append(True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "_verify_plan", verify_with_gates)
+        result = recovery.rebuild_inventory(confirm=True)
+    assert verified == [True]
+    assert (result["pending_releases"], result["reconciled_releases"]) == (0, 1)
+    assert not InventoryControl.objects.get(pk=1).writes_paused
+    assert redis_db.get(gate) is None
+
+    after = inventory_redis_snapshot(redis_db)
+    order_data = client.get(reverse("order-detail", kwargs={"order_id": order.pk})).json()
+    _assert_response(_post_cancel(client, order), 200, {
+        "code": "CANCELLED", "order": order_data, "operation_id": str(intent.pk),
+    })
+    assert order_data["status"] == "CANCELLED"
+    _assert_cancelled(engine, order, intent)
+    assert inventory_redis_snapshot(redis_db) == after
+    if stock_credited:
+        live = engine.inspect_hold(order.reservation_id)
+        assert live["release_decision_at_ms"] == original_receipt["release_decision_at_ms"]
+
+
+def test_database_error_after_redis_release_does_not_report_success(client, checkout, redis_db, monkeypatch):
     engine, _, order = checkout
 
     def fail_confirmation(*args, **kwargs):
@@ -275,9 +324,7 @@ def test_database_error_after_redis_release_does_not_report_success(client, chec
         _assert_response(_post_cancel(client, order), 503, {"code": "DATABASE_UNAVAILABLE"})
 
     intent = _assert_dispatching(engine, order, stock_credited=True)
-    _assert_response(_post_cancel(client, order), 202, {
-        "code": "ORDER_TRANSITION_PENDING", "order_id": str(order.pk), "operation_id": str(intent.pk),
-    })
+    _recover_interrupted_cancellation(client, engine, order, intent, redis_db, monkeypatch, stock_credited=True)
 
 
 def test_success_is_checked_against_current_order_before_serializing(client, checkout, monkeypatch):
