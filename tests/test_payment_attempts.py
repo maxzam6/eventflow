@@ -127,7 +127,8 @@ def test_confirmed_failure_allows_another_attempt(order):
     assert set(order.payment_attempts.values_list("attempt_number", "status")) == {(1, "FAILED"), (2, "DISPATCHING")}
     with pytest.raises(IntegrityError) as error, transaction.atomic():
         PaymentAttempt.objects.filter(pk=first.pk).update(status="UNKNOWN", failed_at=None)
-    _assert_constraint(error, "payment_attempt_prior_failed")
+    _assert_constraint(error, "payment_attempt_status_transition")
+    assert set(order.payment_attempts.values_list("attempt_number", "status")) == {(1, "FAILED"), (2, "DISPATCHING")}
 
 
 @pytest.mark.parametrize("status", ["DISPATCHING", "PENDING", "UNKNOWN", "SUCCEEDED"])
@@ -165,6 +166,100 @@ def test_update_cannot_change_payment_attempt_identity_or_terms(order, field):
     _assert_constraint(error, "payment_attempt_immutable")
     attempt.refresh_from_db()
     assert getattr(attempt, field) == original
+
+
+_ALLOWED_TRANSITIONS = {
+    "DISPATCHING": {"DISPATCHING", "PENDING", "UNKNOWN", "SUCCEEDED", "FAILED"},
+    "PENDING": {"PENDING", "UNKNOWN", "SUCCEEDED", "FAILED"},
+    "UNKNOWN": {"UNKNOWN", "PENDING", "SUCCEEDED", "FAILED"},
+    "SUCCEEDED": {"SUCCEEDED"},
+    "FAILED": {"FAILED"},
+}
+
+
+def _terminal_times(status, timestamp):
+    return {
+        "succeeded_at": timestamp if status == "SUCCEEDED" else None,
+        "failed_at": timestamp if status == "FAILED" else None,
+    }
+
+
+@pytest.mark.parametrize("current", PaymentAttemptStatus.values)
+@pytest.mark.parametrize("target", PaymentAttemptStatus.values)
+def test_payment_status_transition_matrix_via_queryset_update(order, current, target):
+    now = timezone.now()
+    attempt = _attempt(order, status=current, **_terminal_times(current, now))
+    before = PaymentAttempt.objects.values().get(pk=attempt.pk)
+    row = PaymentAttempt.objects.filter(pk=attempt.pk)
+    changes = {
+        "status": target,
+        **_terminal_times(target, now),
+        "dispatch_attempts": 2,
+        "dispatch_lease_until": now,
+        "reconciliation_attempts": 3,
+        "last_reconciled_at": now,
+    }
+
+    if target in _ALLOWED_TRANSITIONS[current]:
+        assert row.update(**changes) == 1
+        assert row.values().get() == {**before, **changes}
+    else:
+        with pytest.raises(IntegrityError) as error, transaction.atomic():
+            row.update(**changes)
+        _assert_constraint(error, "payment_attempt_status_transition")
+        assert error.value.__cause__.sqlstate == "23514"
+        assert row.values().get() == before
+
+
+@pytest.mark.parametrize("method", ["queryset", "sql"])
+def test_payment_attempt_delete_is_rejected_by_postgresql(order, method):
+    attempt = _attempt(order)
+    before = PaymentAttempt.objects.values().get(pk=attempt.pk)
+
+    with pytest.raises(IntegrityError) as error, transaction.atomic():
+        if method == "queryset":
+            PaymentAttempt.objects.filter(pk=attempt.pk).delete()
+        else:
+            with connection.cursor() as cursor:
+                cursor.execute("DELETE FROM payments_paymentattempt WHERE id = %s", [attempt.pk])
+
+    _assert_constraint(error, "payment_attempt_delete_forbidden")
+    assert error.value.__cause__.sqlstate == "23514"
+    assert PaymentAttempt.objects.values().get(pk=attempt.pk) == before
+
+
+def test_provider_id_allows_first_assignment_and_identical_updates(order):
+    attempt = _attempt(order)
+    assert attempt.provider_payment_id is None
+    row = PaymentAttempt.objects.filter(pk=attempt.pk)
+    for _ in range(2):
+        assert row.update(provider_payment_id="provider-reference") == 1
+        assert row.values_list("provider_payment_id", flat=True).get() == "provider-reference"
+
+
+@pytest.mark.parametrize("replacement", [None, "another-reference"], ids=["clear", "replace"])
+def test_provider_id_cannot_change_after_assignment(order, replacement):
+    attempt = _attempt(order, provider_payment_id="provider-reference")
+    row = PaymentAttempt.objects.filter(pk=attempt.pk)
+    with pytest.raises(IntegrityError) as error, transaction.atomic():
+        row.update(provider_payment_id=replacement)
+    _assert_constraint(error, "payment_attempt_provider_id_immutable")
+    assert error.value.__cause__.sqlstate == "23514"
+    assert row.values_list("provider_payment_id", flat=True).get() == "provider-reference"
+
+
+@pytest.mark.parametrize("write", ["insert", "update"])
+def test_provider_id_rejects_empty_string(order, write):
+    attempt = _attempt(order) if write == "update" else None
+    with pytest.raises(IntegrityError) as error, transaction.atomic():
+        if attempt is None:
+            _attempt(order, provider_payment_id="")
+        else:
+            PaymentAttempt.objects.filter(pk=attempt.pk).update(provider_payment_id="")
+    _assert_constraint(error, "payment_attempt_provider_id_nonempty")
+    assert list(order.payment_attempts.values_list("provider_payment_id", flat=True)) == (
+        [] if attempt is None else [None]
+    )
 
 
 @pytest.mark.parametrize("first_status", ["DISPATCHING", "SUCCEEDED"])
@@ -282,5 +377,59 @@ def test_payment_migrations_reverse_and_reapply_without_touching_orders(order):
             assert all(condition in predicate for condition in conditions)
         assert _attempt(order).order_id == order.pk
         assert Order.objects.values().get(pk=order.pk) == order_before
+    finally:
+        MigrationExecutor(connection).migrate(latest)
+
+
+def _guard_definitions():
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT pg_get_functiondef('payments_guard_attempt_write()'::regprocedure),
+                   to_regprocedure('payments_reject_attempt_delete()') IS NOT NULL,
+                   EXISTS (
+                       SELECT 1 FROM pg_trigger
+                       WHERE tgrelid = 'payments_paymentattempt'::regclass
+                         AND tgname = 'payment_attempt_delete_guard'
+                   ),
+                   EXISTS (
+                       SELECT 1 FROM pg_constraint
+                       WHERE conrelid = 'payments_paymentattempt'::regclass
+                         AND conname = 'payment_attempt_provider_id_nonempty'
+                   )
+        """)
+        return cursor.fetchone()
+
+
+def test_integrity_guards_migration_reverses_and_reapplies_on_existing_attempt(order):
+    attempt = _attempt(
+        order, status="SUCCEEDED", succeeded_at=timezone.now(), provider_payment_id="provider-reference",
+    )
+    row = PaymentAttempt.objects.filter(pk=attempt.pk)
+    before = row.values().get()
+    hardened = _guard_definitions()
+    assert hardened[1:] == (True, True, True)
+    before_hardening = [("payments", "0001_initial")]
+    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    try:
+        MigrationExecutor(connection).migrate(before_hardening)
+        legacy = _guard_definitions()
+        assert legacy[1:] == (False, False, False)
+        assert legacy[0] != hardened[0]
+        assert row.values().get() == before
+
+        # Exercise the restored permissions while retaining the real audit row for reapplication.
+        with transaction.atomic():
+            assert row.update(status="UNKNOWN", succeeded_at=None, provider_payment_id="") == 1
+            assert row.delete()[0] == 1
+            assert not row.exists()
+            transaction.set_rollback(True)
+
+        MigrationExecutor(connection).migrate(latest)
+        assert _guard_definitions() == hardened
+        assert row.values().get() == before
+        with pytest.raises(IntegrityError) as error, transaction.atomic():
+            row.delete()
+        _assert_constraint(error, "payment_attempt_delete_forbidden")
+        assert row.values().get() == before
     finally:
         MigrationExecutor(connection).migrate(latest)

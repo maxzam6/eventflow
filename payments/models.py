@@ -59,6 +59,10 @@ class PaymentAttempt(models.Model):
                 fields=["provider", "provider_payment_id"], condition=Q(provider_payment_id__isnull=False),
                 name="payment_attempt_provider_id_key",
             ),
+            models.CheckConstraint(
+                condition=Q(provider_payment_id__isnull=True) | ~Q(provider_payment_id=""),
+                name="payment_attempt_provider_id_nonempty",
+            ),
             models.CheckConstraint(condition=Q(status__in=PaymentAttemptStatus.values), name="payment_attempt_status_valid"),
             models.CheckConstraint(condition=Q(amount__gte=0), name="payment_attempt_amount_nonnegative"),
             models.CheckConstraint(condition=Q(attempt_number__gt=0), name="payment_attempt_number_positive"),
