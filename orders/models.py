@@ -37,6 +37,7 @@ class Order(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["reservation"], condition=BLOCKING_ORDER, name=SINGLE_ACTIVE_ORDER),
+            models.UniqueConstraint(fields=["order_id", "reservation"], name="order_reservation_identity_key"),
             models.CheckConstraint(condition=Q(status__in=OrderStatus.values), name="order_status_valid"),
             models.CheckConstraint(condition=Q(amount__gte=0), name="order_amount_nonnegative"),
             models.CheckConstraint(condition=Q(expires_at__gt=F("created_at")), name="order_payment_window_valid"),
