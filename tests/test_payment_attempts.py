@@ -45,6 +45,34 @@ def _attempt(order, **overrides):
     })
 
 
+def _attempt_in_state(order, status, **overrides):
+    attempt = _attempt(order, **overrides)
+    if status != PaymentAttemptStatus.DISPATCHING:
+        PaymentAttempt.objects.filter(pk=attempt.pk).update(
+            status=status, **_terminal_times(status, timezone.now()),
+        )
+        attempt.refresh_from_db()
+    return attempt
+
+
+def _insert_attempt_sql(order, status, *, attempt_number=1):
+    attempt_id = uuid4()
+    now = timezone.now()
+    terminal_times = _terminal_times(status, now)
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            INSERT INTO payments_paymentattempt (
+                id, order_id, reservation_id, attempt_number, provider, status, amount, currency,
+                created_at, updated_at, succeeded_at, failed_at, dispatch_attempts, reconciliation_attempts,
+                last_provider_status, failure_code
+            ) VALUES (%s, %s, %s, %s, 'test-provider', %s, %s, %s, %s, %s, %s, %s, 0, 0, '', '')
+        """, [
+            attempt_id, order.pk, order.reservation_id, attempt_number, status, order.amount, order.currency,
+            now, now, terminal_times["succeeded_at"], terminal_times["failed_at"],
+        ])
+    return attempt_id
+
+
 def _assert_constraint(error, name):
     assert error.value.__cause__.diag.constraint_name == name
 
@@ -65,6 +93,33 @@ def test_creates_an_attempt_with_locked_terms_and_initial_defaults(order):
     ))
 
 
+@pytest.mark.parametrize("status", ["PENDING", "UNKNOWN", "SUCCEEDED", "FAILED"])
+def test_initial_status_rejects_non_dispatching_orm_insert(order, status):
+    with pytest.raises(IntegrityError) as error, transaction.atomic():
+        PaymentAttempt.objects.create(
+            order=order, reservation_id=order.reservation_id, attempt_number=1, provider="test-provider",
+            amount=order.amount, currency=order.currency, status=status, **_terminal_times(status, timezone.now()),
+        )
+    _assert_constraint(error, "payment_attempt_initial_status")
+    assert error.value.__cause__.sqlstate == "23514"
+    assert not order.payment_attempts.exists()
+
+
+def test_initial_status_checks_raw_sql_before_snapshot_eligibility(order):
+    with pytest.raises(IntegrityError) as error, transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        _insert_attempt_sql(order, "SUCCEEDED")
+    _assert_constraint(error, "payment_attempt_initial_status")
+    assert error.value.__cause__.sqlstate == "23514"
+    assert not order.payment_attempts.exists()
+
+
+def test_initial_status_allows_dispatching_raw_sql_insert(order):
+    attempt_id = _insert_attempt_sql(order, "DISPATCHING")
+    assert order.payment_attempts.get(pk=attempt_id).status == "DISPATCHING"
+
+
 def test_payments_have_independent_unique_uuids(order):
     first = _attempt(order)
     other = _create_order("payment-uuid-other")
@@ -75,7 +130,7 @@ def test_payments_have_independent_unique_uuids(order):
 
 
 def test_attempt_number_is_unique_per_order_across_history(order):
-    _attempt(order, status="FAILED", failed_at=timezone.now())
+    _attempt_in_state(order, "FAILED")
     with pytest.raises(IntegrityError) as error, transaction.atomic():
         _attempt(order)
     _assert_constraint(error, "payment_attempt_order_number_key")
@@ -93,7 +148,7 @@ def test_composite_foreign_key_rejects_existing_but_unrelated_reservation(order)
     ({"amount": Decimal("-0.001")}, "payment_attempt_amount_nonnegative"),
     ({"amount": Decimal("0.001")}, "payment_attempt_order_terms"),
     ({"currency": "EUR"}, "payment_attempt_order_terms"),
-    ({"status": "INVALID"}, "payment_attempt_status_valid"),
+    ({"status": "INVALID"}, "payment_attempt_status_transition"),
     ({"attempt_number": 0}, "payment_attempt_number_positive"),
     ({"status": "SUCCEEDED"}, "payment_attempt_succeeded_at"),
     ({"status": "FAILED"}, "payment_attempt_failed_at"),
@@ -105,10 +160,16 @@ def test_composite_foreign_key_rejects_existing_but_unrelated_reservation(order)
 def test_rejects_invalid_state_and_terms_in_postgresql(order, override, constraint):
     now = timezone.now()
     inputs = {field: now if value is True else value for field, value in override.items()}
+    # Exercise terminal-time constraints through UPDATE now that INSERT requires DISPATCHING.
+    attempt = _attempt(order) if "status" in inputs else None
+    before = list(order.payment_attempts.values())
     with pytest.raises(IntegrityError) as error, transaction.atomic():
-        _attempt(order, **inputs)
+        if attempt is None:
+            _attempt(order, **inputs)
+        else:
+            PaymentAttempt.objects.filter(pk=attempt.pk).update(**inputs)
     _assert_constraint(error, constraint)
-    assert not PaymentAttempt.objects.filter(order=order).exists()
+    assert list(order.payment_attempts.values()) == before
 
 
 def test_confirmed_failure_allows_another_attempt(order):
@@ -134,11 +195,14 @@ def test_confirmed_failure_allows_another_attempt(order):
 @pytest.mark.parametrize("status", ["DISPATCHING", "PENDING", "UNKNOWN", "SUCCEEDED"])
 @pytest.mark.parametrize("incoming", ["DISPATCHING", "FAILED"])
 def test_only_failed_history_allows_creation(order, status, incoming):
-    now = timezone.now()
-    existing = _attempt(order, status=status, succeeded_at=now if status == "SUCCEEDED" else None)
+    existing = _attempt_in_state(order, status)
     with pytest.raises(IntegrityError) as error, transaction.atomic():
-        _attempt(order, attempt_number=2, status=incoming, failed_at=now if incoming == "FAILED" else None)
-    _assert_constraint(error, "payment_attempt_prior_failed")
+        if incoming == "DISPATCHING":
+            _attempt(order, attempt_number=2)
+        else:
+            _insert_attempt_sql(order, incoming, attempt_number=2)
+    constraint = "payment_attempt_prior_failed" if incoming == "DISPATCHING" else "payment_attempt_initial_status"
+    _assert_constraint(error, constraint)
     assert order.payment_attempts.get().pk == existing.pk
 
 
@@ -188,7 +252,7 @@ def _terminal_times(status, timestamp):
 @pytest.mark.parametrize("target", PaymentAttemptStatus.values)
 def test_payment_status_transition_matrix_via_queryset_update(order, current, target):
     now = timezone.now()
-    attempt = _attempt(order, status=current, **_terminal_times(current, now))
+    attempt = _attempt_in_state(order, current)
     before = PaymentAttempt.objects.values().get(pk=attempt.pk)
     row = PaymentAttempt.objects.filter(pk=attempt.pk)
     changes = {
@@ -277,9 +341,7 @@ def test_concurrent_orders_share_one_attempt_slot_on_the_reservation(order, firs
         db = connections["default"]
         try:
             with transaction.atomic():
-                attempt = _attempt(
-                    order, status=first_status, succeeded_at=timezone.now() if first_status == "SUCCEEDED" else None,
-                )
+                attempt = _attempt_in_state(order, first_status)
                 inserted.set()
                 assert commit_insert.wait(10)
             return attempt.pk
@@ -401,9 +463,7 @@ def _guard_definitions():
 
 
 def test_integrity_guards_migration_reverses_and_reapplies_on_existing_attempt(order):
-    attempt = _attempt(
-        order, status="SUCCEEDED", succeeded_at=timezone.now(), provider_payment_id="provider-reference",
-    )
+    attempt = _attempt_in_state(order, "SUCCEEDED", provider_payment_id="provider-reference")
     row = PaymentAttempt.objects.filter(pk=attempt.pk)
     before = row.values().get()
     hardened = _guard_definitions()
@@ -431,5 +491,49 @@ def test_integrity_guards_migration_reverses_and_reapplies_on_existing_attempt(o
             row.delete()
         _assert_constraint(error, "payment_attempt_delete_forbidden")
         assert row.values().get() == before
+    finally:
+        MigrationExecutor(connection).migrate(latest)
+
+
+def test_initial_status_migration_round_trip_preserves_historical_attempts(order):
+    other = _create_order("payment-initial-status-legacy")
+    candidate = _create_order("payment-initial-status-candidate")
+    legacy_target = [("payments", "0002_payment_attempt_integrity_guards")]
+    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    try:
+        MigrationExecutor(connection).migrate(legacy_target)
+        legacy = _guard_definitions()
+        assert legacy[1:] == (True, True, True)
+        assert "payment_attempt_initial_status" not in legacy[0]
+        _insert_attempt_sql(order, "SUCCEEDED")
+        _insert_attempt_sql(other, "PENDING")
+        with pytest.raises(IntegrityError) as error, transaction.atomic():
+            _insert_attempt_sql(candidate, "INVALID")
+        _assert_constraint(error, "payment_attempt_status_valid")
+        before = list(PaymentAttempt.objects.order_by("id").values())
+
+        MigrationExecutor(connection).migrate(latest)
+        hardened = _guard_definitions()
+        assert hardened[1:] == legacy[1:]
+        assert "payment_attempt_initial_status" in hardened[0]
+        assert list(PaymentAttempt.objects.order_by("id").values()) == before
+        with pytest.raises(IntegrityError) as error, transaction.atomic():
+            _insert_attempt_sql(candidate, "FAILED")
+        _assert_constraint(error, "payment_attempt_initial_status")
+
+        MigrationExecutor(connection).migrate(legacy_target)
+        assert _guard_definitions() == legacy
+        assert list(PaymentAttempt.objects.order_by("id").values()) == before
+        with transaction.atomic():
+            attempt_id = _insert_attempt_sql(candidate, "FAILED")
+            assert PaymentAttempt.objects.get(pk=attempt_id).status == "FAILED"
+            transaction.set_rollback(True)
+
+        MigrationExecutor(connection).migrate(latest)
+        assert _guard_definitions() == hardened
+        with pytest.raises(IntegrityError) as error, transaction.atomic():
+            _insert_attempt_sql(candidate, "FAILED")
+        _assert_constraint(error, "payment_attempt_initial_status")
+        assert list(PaymentAttempt.objects.order_by("id").values()) == before
     finally:
         MigrationExecutor(connection).migrate(latest)
