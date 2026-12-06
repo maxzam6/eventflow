@@ -471,17 +471,19 @@ def test_integrity_guards_migration_reverses_and_reapplies_on_existing_attempt(o
     before_hardening = [("payments", "0001_initial")]
     latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     try:
-        MigrationExecutor(connection).migrate(before_hardening)
+        legacy_state = MigrationExecutor(connection).migrate(before_hardening)
+        legacy_attempt = legacy_state.apps.get_model("payments", "PaymentAttempt")
+        legacy_row = legacy_attempt.objects.filter(pk=attempt.pk)
         legacy = _guard_definitions()
         assert legacy[1:] == (False, False, False)
         assert legacy[0] != hardened[0]
-        assert row.values().get() == before
+        assert legacy_row.values().get() == before
 
         # Exercise the restored permissions while retaining the real audit row for reapplication.
         with transaction.atomic():
-            assert row.update(status="UNKNOWN", succeeded_at=None, provider_payment_id="") == 1
-            assert row.delete()[0] == 1
-            assert not row.exists()
+            assert legacy_row.update(status="UNKNOWN", succeeded_at=None, provider_payment_id="") == 1
+            assert legacy_row.delete()[0] == 1
+            assert not legacy_row.exists()
             transaction.set_rollback(True)
 
         MigrationExecutor(connection).migrate(latest)

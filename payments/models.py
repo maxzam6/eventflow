@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 
 class PaymentAttemptStatus(models.TextChoices):
@@ -96,5 +97,72 @@ class PaymentAttempt(models.Model):
                 fields=["reconciliation_lease_until"],
                 condition=Q(status__in=RECONCILABLE_STATUSES, reconciliation_lease_until__isnull=False),
                 name="payment_reconcile_lease_idx",
+            ),
+        ]
+
+
+class PaymentDispatchOutboxStatus(models.TextChoices):
+    PENDING = "PENDING", "Pending"
+    PUBLISHING = "PUBLISHING", "Publishing"
+    PUBLISHED = "PUBLISHED", "Published"
+
+
+class PaymentDispatchOutbox(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    payment_attempt = models.OneToOneField(PaymentAttempt, on_delete=models.PROTECT, related_name="dispatch_outbox")
+    status = models.CharField(
+        max_length=10, choices=PaymentDispatchOutboxStatus, default=PaymentDispatchOutboxStatus.PENDING,
+    )
+    publish_attempts = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(default=timezone.now)
+    # This lease guards broker publication. PaymentAttempt.dispatch_lease_until guards worker execution.
+    publish_lease_until = models.DateTimeField(null=True, blank=True)
+    publish_lease_token = models.UUIDField(null=True, blank=True)
+    # Broker acceptance leaves this timestamp available even if the message needs to be published again.
+    published_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True, default="", help_text="Safe error summary only.")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=PaymentDispatchOutboxStatus.values),
+                name="payment_outbox_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        status=PaymentDispatchOutboxStatus.PUBLISHING,
+                        publish_lease_until__isnull=False,
+                        publish_lease_token__isnull=False,
+                    )
+                    | (
+                        ~Q(status=PaymentDispatchOutboxStatus.PUBLISHING)
+                        & Q(publish_lease_until__isnull=True, publish_lease_token__isnull=True)
+                    )
+                ),
+                name="payment_outbox_publish_lease",
+            ),
+            models.CheckConstraint(
+                condition=~Q(status=PaymentDispatchOutboxStatus.PUBLISHED) | Q(published_at__isnull=False),
+                name="payment_outbox_published_at",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["next_attempt_at", "created_at", "id"],
+                condition=Q(status=PaymentDispatchOutboxStatus.PENDING),
+                name="payment_outbox_pending_idx",
+            ),
+            models.Index(
+                fields=["publish_lease_until", "created_at", "id"],
+                condition=Q(status=PaymentDispatchOutboxStatus.PUBLISHING),
+                name="payment_outbox_lease_idx",
+            ),
+            models.Index(
+                fields=["published_at", "created_at", "id"],
+                condition=Q(status=PaymentDispatchOutboxStatus.PUBLISHED),
+                name="payment_outbox_published_idx",
             ),
         ]
