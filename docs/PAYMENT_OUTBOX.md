@@ -115,3 +115,47 @@ For conflicts that stop recovery, `--check` leaves the existing maintenance
 state unchanged. `--confirm` keeps PostgreSQL writes paused and the Redis
 maintenance key set. Recovery does not infer a failed payment or move an
 already released order to another state.
+
+### Read-only conflict audit
+
+Run `python manage.py audit_payment_release_conflicts` against a PostgreSQL
+ledger with the payment and inventory tables already installed, and its
+corresponding inventory Redis. The optional `--database` selects a configured
+PostgreSQL alias. Inventory Redis still comes from
+`INVENTORY_REDIS_URL`. The command immediately exits with an error if it
+cannot acquire the exclusive inventory advisory lock. It holds the lock
+during a PostgreSQL read-only, repeatable-read transaction and reads Redis
+with GET, HGET and ZSCORE. It preserves both maintenance gates.
+
+The JSON report starts with the audit time, database alias, maintenance
+states, totals by status and conflict totals by release status and Redis
+classification. The `conflicts` array contains each PREPARED, DISPATCHING or
+APPLIED release with a non-failed payment attempt on its reservation. Each row
+contains the release, order and reservation identifiers and states, the
+reservation ticket type, quantity and expiry, and any expiry intent. The full
+payment history for that reservation includes attempt IDs and numbers, order
+IDs, providers, timestamps, status and `is_non_failed`. Redis evidence includes
+reservation status, operation ID and type, release decision time, expiry
+membership and score, stock, original request result status and maintenance
+state. Unknown or unreadable values use null where applicable. The report
+excludes provider payment IDs, customer information and raw Redis documents.
+
+| Redis classification | Observed evidence |
+| --- | --- |
+| `NO_REDIS_RECORD` | The reservation hash entry is absent. |
+| `HELD_WITHOUT_RELEASE_RECEIPT` | A matching held record carries no release operation. |
+| `MATCHING_RELEASE_RECEIPT` | Reservation identity, quantity and deadline match, the operation UUID matches the intent, the release decision precedes the deadline, and the terminal record is outside the expiry index. |
+| `RELEASE_RECEIPT_OTHER_OPERATION` | A release record carries a valid decision time and a different operation UUID. Evidence for this intent is incomplete. |
+| `INCOMPLETE_RELEASE_EVIDENCE` | The release evidence is missing required fields or conflicts with the state, deadline or expiry index. |
+| `EXPIRE_RECEIPT` | The tagged expiry receipt matches the durable expiry intent and reservation. |
+| `MALFORMED_REDIS_RECORD` | The reservation entry is unreadable or disagrees with its durable identity or deadline. |
+| `REDIS_UNAVAILABLE` | Redis could not be read. PostgreSQL findings remain available. |
+| `UNKNOWN` | The available evidence does not establish one of the other observations. |
+
+A PREPARED intent with a Redis release receipt and any APPLIED conflict are
+marked `CRITICAL`. For DISPATCHING with a matching receipt, verify PostgreSQL
+commit history and the operation UUID. For APPLIED, reconcile the actual
+provider result and check every order on the reservation before any decision
+about compensation. Redis may be incomplete and a matching receipt can only
+describe an inventory operation. It cannot establish whether an external
+payment succeeded. The audit offers no automatic repair.
