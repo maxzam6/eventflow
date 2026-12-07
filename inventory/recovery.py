@@ -408,6 +408,10 @@ def _audit_ticket_indexes(
             if expected_ticket != ticket:
                 raise RecoveryError(f"{context}: belongs to ticket {expected_ticket}")
             record = _json_object(value, context)
+            if "release_decision_at_ms" in record and (
+                record.get("status") != Reservation.Status.RELEASED or not record.get("operation_id")
+            ):
+                raise RecoveryError(f"{context}: Redis release decision evidence is incomplete or inconsistent")
             intent = intents.get(reservation_id)
             expiry_intent = expiry_intents.get(reservation_id)
             if expiry_intent and (

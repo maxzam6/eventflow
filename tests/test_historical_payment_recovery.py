@@ -132,6 +132,29 @@ def test_prepared_conflict_fails_closed_without_clean_redis_evidence(order, redi
     _assert_recovery_refuses(redis_db, engine, message)
 
 
+@pytest.mark.parametrize("expired", [False, True], ids=["held", "tagged-expiry"])
+def test_prepared_conflict_rejects_incomplete_release_decision_evidence(order, redis_db, expired):
+    _advance(_pay(order), "UNKNOWN")
+    engine = Inventory(order.reservation.ticket_type_id)
+    if expired:
+        make_due(engine, order, redis_db)
+        assert expire_reservation(order.reservation_id) == "EXPIRED"
+    _legacy_intent(order, "PREPARED")
+
+    rid = str(order.reservation_id)
+    reservations = engine.keys[1]
+    record = json.loads(redis_db.hget(reservations, rid))
+    if expired:
+        assert record["status"] == "EXPIRED" and record["operation_type"] == "EXPIRE"
+        assert "operation_id" in record
+    else:
+        assert record["status"] == "HELD" and "operation_id" not in record
+    record["release_decision_at_ms"] = record["expires_at_ms"] - 1
+    redis_db.hset(reservations, rid, json.dumps(record))
+
+    _assert_recovery_refuses(redis_db, engine, "Redis release decision evidence is incomplete or inconsistent")
+
+
 @pytest.mark.parametrize("failure", ["verify", "open"])
 def test_failed_rebuild_does_not_reject_prepared_payment_conflict(order, redis_db, monkeypatch, failure):
     _pay(order)
