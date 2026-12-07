@@ -126,6 +126,19 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
+PAYMENT_OUTBOX_DISPATCH_ENABLED = os.environ.get("PAYMENT_OUTBOX_DISPATCH_ENABLED") == "1"
+PAYMENT_OUTBOX_BATCH_SIZE = int(os.environ.get("PAYMENT_OUTBOX_BATCH_SIZE", "10"))
+PAYMENT_OUTBOX_LEASE_SECONDS = int(os.environ.get("PAYMENT_OUTBOX_LEASE_SECONDS", "120"))
+PAYMENT_OUTBOX_SOCKET_TIMEOUT_SECONDS = float(os.environ.get("PAYMENT_OUTBOX_SOCKET_TIMEOUT_SECONDS", "3"))
+PAYMENT_OUTBOX_RETRY_BASE_SECONDS = int(os.environ.get("PAYMENT_OUTBOX_RETRY_BASE_SECONDS", "5"))
+PAYMENT_OUTBOX_RETRY_MAX_SECONDS = int(os.environ.get("PAYMENT_OUTBOX_RETRY_MAX_SECONDS", "300"))
+if PAYMENT_OUTBOX_DISPATCH_ENABLED:
+    CELERY_BEAT_SCHEDULE["scan-payment-outbox"] = {
+        "task": "payments.tasks.scan_payment_outbox",
+        "schedule": 15.0,
+        "options": {"expires": 15},
+    }
+
 WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")
 WAITING_ROOM_REDIS_PREFIX = os.environ.get("WAITING_ROOM_REDIS_PREFIX", "eventflow:wr").removesuffix(":v3").removesuffix(":v2").removesuffix(":v1")
 WAITING_ROOM_ADMISSION_RATE = float(os.environ.get("WAITING_ROOM_ADMISSION_RATE", "5"))
