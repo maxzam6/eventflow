@@ -52,6 +52,7 @@ class RebuildPlan:
     releases: list = field(default_factory=list)
     dispatches: list = field(default_factory=list)
     rejected_releases: list = field(default_factory=list)
+    payment_conflict_rejections: list = field(default_factory=list)
     pending_releases: int = 0
     expiry_dispatches: list = field(default_factory=list)
     pending_expiry_intents: int = 0
@@ -72,6 +73,7 @@ class RebuildPlan:
             "reconciled_expiries": self.reconciled_expiries,
             "reconciled_releases": len(self.releases),
             "pending_releases": self.pending_releases,
+            "payment_conflict_rejections": len(self.payment_conflict_rejections),
             "pending_expiry_intents": self.pending_expiry_intents,
             "reconciled_expiry_intents": self.reconciled_expiry_intents,
         }
@@ -140,6 +142,8 @@ def _build_plan(redis, using):
     plan.reconciled, plan.reconciled_expiries, released, release_decisions, tagged_expiries = _check_existing_redis(
         redis, requests, durable_reservations, now_ms, plan.stock, intents, expiry_intents,
     )
+    # Only PREPARED conflicts can pass the ledger and Redis evidence checks.
+    plan.payment_conflict_rejections = [intent.pk for intent in intents.values() if intent.blocking_payment]
     plan.reconciled_expiry_intents = len(tagged_expiries)
     plan.pending_releases = sum(
         intent.status != OrderReleaseIntent.Status.APPLIED for intent in intents.values()
@@ -171,19 +175,17 @@ def _build_plan(redis, using):
             if deadline > now_ms:
                 raise RecoveryError(f"Expiry operation {expiry_intent.pk}: reservation is not due")
             plan.expiry_dispatches.append(expiry_intent)
-            if intent and intent.status == OrderReleaseIntent.Status.PREPARED:
-                plan.rejected_releases.append(intent.pk)
         elif reservation_id in released:
             # A verified receipt won before expiry. Restore its debit before replaying the credit.
             record["status"] = Reservation.Status.HELD
         elif record["status"] == Reservation.Status.HELD and deadline <= now_ms:
             record["status"] = Reservation.Status.EXPIRED
             plan.expired.append(UUID(reservation_id))
-        if intent and intent.status != OrderReleaseIntent.Status.APPLIED:
-            if record["status"] == Reservation.Status.HELD and intent.status == OrderReleaseIntent.Status.DISPATCHING:
-                plan.dispatches.append(intent)
-            elif record["status"] != Reservation.Status.HELD:
+        if intent and not intent.blocking_payment and intent.status != OrderReleaseIntent.Status.APPLIED:
+            if record["status"] != Reservation.Status.HELD or expiry_intent:
                 plan.rejected_releases.append(intent.pk)
+            elif intent.status == OrderReleaseIntent.Status.DISPATCHING:
+                plan.dispatches.append(intent)
         if record["status"] in (Reservation.Status.HELD, Reservation.Status.CONSUMED):
             plan.stock[ticket] -= record["quantity"]
         if record["status"] == Reservation.Status.HELD:
@@ -215,10 +217,24 @@ def _release_intents(using, durable_reservations, expiry_intents):
     for intent in rows.iterator(chunk_size=BATCH_SIZE):
         order = intent.order
         reservation_id = str(order.reservation_id)
-        if reservation_id not in durable_reservations or reservation_id in intents or order.paid_at is not None:
+        if intent.blocking_payment:
+            if intent.status == OrderReleaseIntent.Status.APPLIED:
+                raise RecoveryError(
+                    f"Release operation {intent.pk}: APPLIED release conflicts with non-failed payment attempt; "
+                    "provider reconciliation required."
+                )
+            if intent.status == OrderReleaseIntent.Status.DISPATCHING:
+                raise RecoveryError(
+                    f"Release operation {intent.pk}: DISPATCHING release conflicts with a non-failed payment attempt"
+                )
+        if reservation_id not in durable_reservations or reservation_id in intents:
             raise RecoveryError(f"Release operation {intent.pk}: inconsistent reservation or order")
-        if intent.status == OrderReleaseIntent.Status.DISPATCHING and intent.blocking_payment:
-            raise RecoveryError(f"Release operation {intent.pk}: reservation has a non-failed payment attempt")
+        if intent.blocking_payment:
+            # PREPARED is eligible only for evidence-based rejection, even if payment moved the order on.
+            intents[reservation_id] = intent
+            continue
+        if order.paid_at is not None:
+            raise RecoveryError(f"Release operation {intent.pk}: inconsistent reservation or order")
         if intent.status == OrderReleaseIntent.Status.APPLIED:
             valid = order.status == OrderStatus.CANCELLED and order.reservation.status == Reservation.Status.RELEASED
         else:
@@ -319,6 +335,20 @@ def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacit
     if missing:
         ticket, reservation_id = min(missing)
         raise RecoveryError(f"Redis ticket {ticket}: HELD request result is missing Reservation {reservation_id}")
+    payment_conflict_tickets = set()
+    for rid, intent in intents.items():
+        if not intent.blocking_payment:
+            continue
+        ticket, record = expected_reservations[rid]
+        if record["status"] == Reservation.Status.RELEASED:
+            raise RecoveryError(f"Release operation {intent.pk}: PREPARED release has an already released reservation")
+        if rid not in confirmed_holds or (ticket, rid) not in observed:
+            raise RecoveryError(
+                f"Release operation {intent.pk}: missing Redis evidence for PREPARED release "
+                "with a non-failed payment attempt"
+            )
+        payment_conflict_tickets.add(ticket)
+
     # An already committed expiry adds no new evidence about an interrupted operation's balance.
     ambiguous_tickets = {
         expected_reservations[rid][0] for rid, intent in expiry_intents.items()
@@ -328,7 +358,7 @@ def _check_existing_redis(redis, requests, durable_reservations, now_ms, capacit
         expected_reservations[rid][0] for rid, intent in intents.items()
         if intent.status == OrderReleaseIntent.Status.DISPATCHING and rid not in released
     }
-    audited_tickets = {ticket for ticket, _ in credited} | (
+    audited_tickets = payment_conflict_tickets | {ticket for ticket, _ in credited} | (
         {ticket for ticket, _ in expiry_receipts} - ambiguous_tickets
     )
     if audited_tickets:
@@ -494,6 +524,11 @@ def _replace_inventory(redis, using):
             raise RecoveryError("Redis maintenance marker disappeared during recovery")
         if opened != 1:
             raise RecoveryError("A hold expired during verification. Rerun recovery to refresh the snapshot.")
+        # The exclusive advisory lock still blocks inventory writers. Terminate any remaining
+        # payment-conflicting PREPARED releases only after snapshot verification and gate acknowledgement.
+        OrderReleaseIntent.objects.using(using).filter(
+            pk__in=plan.payment_conflict_rejections, status=OrderReleaseIntent.Status.PREPARED,
+        ).update(status=OrderReleaseIntent.Status.REJECTED, updated_at=timezone.now())
     except BaseException:
         # Restore both gates where reachable. A lost Redis reply may have executed DEL.
         try:
@@ -540,7 +575,7 @@ def _replay_dispatches(redis, plan):
     for ticket, available in plan.stock.items():
         for record in plan.reservations[ticket].values():
             record["available"] = available
-    plan.pending_releases -= len(plan.releases) + len(plan.rejected_releases)
+    plan.pending_releases -= len(plan.releases) + len(plan.rejected_releases) + len(plan.payment_conflict_rejections)
 
 
 def _verify_dispatch_replay(redis, operation, intent, record, expected):

@@ -90,3 +90,28 @@ provider results, and handle a successful payment against an expired
 reservation through compensation. Broker retries can duplicate messages.
 Execution must use the PaymentAttempt UUID for idempotency. This stage
 provides no end-to-end exactly-once payment guarantee.
+
+### Historical payment and release conflicts
+
+Inventory recovery checks all non-failed payment attempts on a reservation,
+including attempts on another order for the same reservation.
+
+- **PREPARED release**. Recovery verifies the surviving Redis request,
+  reservation, expiry index and stock evidence. A release receipt,
+  inconsistent evidence or missing evidence stops recovery. With valid
+  evidence, `--check` reports the planned termination in
+  `payment_conflict_rejections` without writes. `--confirm` rejects the
+  obsolete intent after verifying the rebuilt snapshot and acknowledging
+  reopening Redis writes. If the reservation is due or expiry is already
+  dispatching, the ordinary expiry confirmation owns state transitions,
+  including moving a pending order to `RECONCILING` when payment is non-failed.
+- **DISPATCHING release**. Recovery stops before replay or inventory
+  replacement. Any surviving receipt and payment state are preserved.
+- **APPLIED release**. Recovery stops and requires provider reconciliation.
+  Operators must preserve the original ledger and receipt while checking the
+  provider result. A confirmed payment may require a refund or compensation.
+
+For conflicts that stop recovery, `--check` leaves the existing maintenance
+state unchanged. `--confirm` keeps PostgreSQL writes paused and the Redis
+maintenance key set. Recovery does not infer a failed payment or move an
+already released order to another state.
