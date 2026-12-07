@@ -7,11 +7,13 @@ from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from orders.models import OrderReleaseIntent, OrderStatus
 from orders.release_intents import expire_orders, persist_release
+from payments.models import nonfailed_payment_attempts
 
 from . import services
 from .coordination import recovery_lock
@@ -206,14 +208,17 @@ def _build_plan(redis, using):
 
 def _release_intents(using, durable_reservations, expiry_intents):
     intents = {}
+    blocking_payment = nonfailed_payment_attempts(using).filter(reservation_id=OuterRef("order__reservation_id"))
     rows = OrderReleaseIntent.objects.using(using).exclude(
         status=OrderReleaseIntent.Status.REJECTED,
-    ).select_related("order__reservation")
+    ).select_related("order__reservation").annotate(blocking_payment=Exists(blocking_payment))
     for intent in rows.iterator(chunk_size=BATCH_SIZE):
         order = intent.order
         reservation_id = str(order.reservation_id)
         if reservation_id not in durable_reservations or reservation_id in intents or order.paid_at is not None:
             raise RecoveryError(f"Release operation {intent.pk}: inconsistent reservation or order")
+        if intent.status == OrderReleaseIntent.Status.DISPATCHING and intent.blocking_payment:
+            raise RecoveryError(f"Release operation {intent.pk}: reservation has a non-failed payment attempt")
         if intent.status == OrderReleaseIntent.Status.APPLIED:
             valid = order.status == OrderStatus.CANCELLED and order.reservation.status == Reservation.Status.RELEASED
         else:

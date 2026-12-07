@@ -19,7 +19,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from eventflow.celery import app
 from payments import dispatcher
 from payments.models import PaymentAttempt, PaymentDispatchOutbox, PaymentDispatchOutboxStatus as Status
-from payments.services import create_payment_attempt_with_outbox
+from payments.services import PaymentAttemptDenied, create_payment_attempt_with_outbox
 from payments.tasks import scan_payment_outbox
 from test_inventory import disable_broker_publish, redis_db
 from test_payment_attempts import _create_order, order
@@ -121,10 +121,9 @@ def test_outbox_insert_failure_rolls_back_attempt(order, monkeypatch):
     assert _create_outbox(order).payment_attempt.order_id == order.pk
 
 
-def test_attempt_insert_failure_leaves_only_original_pair(order, outbox):
-    with pytest.raises(IntegrityError) as error:
+def test_attempt_rejection_leaves_only_original_pair(order, outbox):
+    with pytest.raises(PaymentAttemptDenied, match="PAYMENT_ATTEMPT_EXISTS"):
         _create_outbox(order)
-    assert error.value.__cause__.diag.constraint_name == "payment_attempt_prior_failed"
     assert list(PaymentAttempt.objects.values_list("pk", flat=True)) == [outbox.payment_attempt_id]
     assert list(PaymentDispatchOutbox.objects.values_list("pk", flat=True)) == [outbox.pk]
 

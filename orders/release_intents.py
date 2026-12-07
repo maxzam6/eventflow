@@ -2,12 +2,14 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 from django.db import transaction
+from django.db.models import Case, Exists, OuterRef, Value, When
 from django.utils import timezone
 
 from inventory.coordination import inventory_operation, inventory_transaction
 from inventory.models import Reservation, ReservationExpiryIntent
 from inventory.relation_checks import epoch_ms, request_relation_error, valid_release_decision
 from inventory.services import Inventory
+from payments.models import nonfailed_payment_attempts
 
 from .models import Order, OrderReleaseIntent, OrderStatus
 
@@ -48,6 +50,7 @@ def _create_release_intent(order, reservation, using, *, operation_id=None):
     _require_pending_order(order)
     if reservation.status != Reservation.Status.HELD or request_relation_error(reservation.request, reservation):
         raise ReleaseIntentConflict("Reservation cannot start a release")
+    _require_no_payment_attempt(reservation, using)
     return OrderReleaseIntent.objects.using(using).create(
         operation_id=uuid4() if operation_id is None else operation_id, order=order,
     )
@@ -88,6 +91,7 @@ def _dispatch_prepared_release(recorded, using):
                 return intent
             if reservation.status != Reservation.Status.HELD:
                 return _reject(intent, using)
+            _require_no_payment_attempt(reservation, using)
             intent.status = OrderReleaseIntent.Status.DISPATCHING
             intent.save(update_fields=["status", "updated_at"], using=using)
 
@@ -118,6 +122,7 @@ def _dispatch_release(intent, order, reservation, using):
     _require_pending_order(order)
     if intent.status != OrderReleaseIntent.Status.DISPATCHING or reservation.status != Reservation.Status.HELD:
         raise ReleaseIntentConflict("Dispatch no longer owns a held reservation")
+    _require_no_payment_attempt(reservation, using)
     engine = Inventory(reservation.ticket_type_id)
     deadline = epoch_ms(reservation.expires_at)
     receipt = engine.release(
@@ -171,9 +176,16 @@ def expire_orders(reservation_ids, using):
     """Synchronize dependent order state in the transaction recording inventory expiry."""
     if not reservation_ids:
         return
+    blocking_payment = nonfailed_payment_attempts(using).filter(reservation_id=OuterRef("reservation_id"))
     Order.objects.using(using).filter(
         reservation_id__in=reservation_ids, status=OrderStatus.PENDING_PAYMENT,
-    ).update(status=OrderStatus.EXPIRED, updated_at=timezone.now())
+    ).update(
+        status=Case(
+            When(Exists(blocking_payment), then=Value(OrderStatus.RECONCILING)),
+            default=Value(OrderStatus.EXPIRED),
+        ),
+        updated_at=timezone.now(),
+    )
     OrderReleaseIntent.objects.using(using).filter(
         order__reservation_id__in=reservation_ids,
         status__in=[OrderReleaseIntent.Status.PREPARED, OrderReleaseIntent.Status.DISPATCHING],
@@ -192,6 +204,11 @@ def _lock_order(order_id, using, *, orders=None):
 def _require_pending_order(order):
     if order.status != OrderStatus.PENDING_PAYMENT or order.paid_at is not None:
         raise ReleaseIntentConflict("Order cannot release its reservation")
+
+
+def _require_no_payment_attempt(reservation, using):
+    if nonfailed_payment_attempts(using).filter(reservation=reservation).exists():
+        raise ReleaseIntentConflict("Reservation has a non-failed payment attempt")
 
 
 def _reject(intent, using, *, reason=None):

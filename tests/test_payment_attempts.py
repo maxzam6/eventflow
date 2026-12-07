@@ -133,8 +133,12 @@ def test_attempt_number_is_unique_per_order_across_history(order):
     _attempt_in_state(order, "FAILED")
     with pytest.raises(IntegrityError) as error, transaction.atomic():
         _attempt(order)
-    _assert_constraint(error, "payment_attempt_order_number_key")
+    _assert_constraint(error, "payment_attempt_number_sequence")
     assert PaymentAttempt.objects.filter(order=order).count() == 1
+    with connection.cursor() as cursor:
+        constraints = connection.introspection.get_constraints(cursor, "payments_paymentattempt")
+    unique = constraints["payment_attempt_order_number_key"]
+    assert unique["unique"] and unique["columns"] == ["order_id", "attempt_number"]
 
 
 def test_composite_foreign_key_rejects_existing_but_unrelated_reservation(order):
@@ -327,12 +331,14 @@ def test_provider_id_rejects_empty_string(order, write):
 
 
 @pytest.mark.parametrize("first_status", ["DISPATCHING", "SUCCEEDED"])
-def test_concurrent_orders_share_one_attempt_slot_on_the_reservation(order, first_status):
+def test_concurrent_inserts_serialize_across_active_and_superseded_orders(order, first_status):
     revision, _ = revise_purchase(
         order.purchase_request_id, user_id=order.reservation.user_id, idempotency_key=uuid4(),
     )
     other, _ = create_order(revision.pk, user_id=order.reservation.user_id)
     assert other.pk != order.pk and other.reservation_id == order.reservation_id
+    order.refresh_from_db()
+    assert order.status == "SUPERSEDED" and other.status == "PENDING_PAYMENT"
     inserted = Event()
     commit_insert = Event()
     contender_pid = Queue()
@@ -341,7 +347,7 @@ def test_concurrent_orders_share_one_attempt_slot_on_the_reservation(order, firs
         db = connections["default"]
         try:
             with transaction.atomic():
-                attempt = _attempt_in_state(order, first_status)
+                attempt = _attempt_in_state(other, first_status)
                 inserted.set()
                 assert commit_insert.wait(10)
             return attempt.pk
@@ -354,8 +360,8 @@ def test_concurrent_orders_share_one_attempt_slot_on_the_reservation(order, firs
             db.ensure_connection()
             contender_pid.put(db.connection.info.backend_pid)
             with pytest.raises(IntegrityError) as error, transaction.atomic():
-                _attempt(other)
-            _assert_constraint(error, "payment_attempt_prior_failed")
+                _attempt(order)
+            _assert_constraint(error, "payment_attempt_order_ineligible")
         finally:
             db.close()
 

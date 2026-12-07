@@ -57,3 +57,36 @@ only `BROKER_UNAVAILABLE`, `PUBLISH_TIMEOUT` or `PUBLISH_ERROR` as its error
 summary. A crash or database update failure leaves a recoverable expired lease.
 Rows already marked `PUBLISHED` are outside this scan. Recovery of messages
 subsequently lost by the broker belongs to a later stage.
+
+### Payment and order lifecycle
+
+Payment creation requires an unpaid `PENDING_PAYMENT` order, a `HELD`
+reservation and open payment and reservation windows. PostgreSQL checks the
+actual time after taking both row locks. A release intent for the order or an
+in-flight reservation expiry blocks creation. Every earlier attempt on the
+reservation must be `FAILED`. A new order starts at attempt 1, and retries
+advance the last number for that order by exactly one. The INSERT trigger
+enforces the same rules, including for direct PaymentAttempt inserts.
+
+Payment creation, order replacement and cancellation take the shared
+inventory advisory lock before row locks. Row locks are acquired in this
+order: Reservation, Order, OrderReleaseIntent, then PaymentAttempt when an
+attempt row needs to be updated. The reservation row lock serializes
+direct PaymentAttempt inserts with these writers. Payment creation and direct
+inserts share the same advisory lock that excludes inventory recovery. Readers may conservatively observe a payment just before it becomes
+`FAILED`. That terminal state cannot revert or be deleted.
+
+Any non-failed attempt on the reservation blocks ordinary cancellation and
+replacement. A closed Order payment window leaves the reservation and Redis
+stock alone. Reservation expiry still returns due stock through the existing
+inventory flow, including recovery. It marks the order `EXPIRED` when all
+attempts have failed or there is no payment history. It sets
+`RECONCILING` when there is an unresolved or successful attempt, leaving its
+payment state intact. Reconciliation also blocks ordinary cancellation and
+replacement.
+
+Stage 2C must recheck the ledger before charging, reconcile outstanding
+provider results, and handle a successful payment against an expired
+reservation through compensation. Broker retries can duplicate messages.
+Execution must use the PaymentAttempt UUID for idempotency. This stage
+provides no end-to-end exactly-once payment guarantee.

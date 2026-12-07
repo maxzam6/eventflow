@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from inventory.coordination import inventory_transaction
 from inventory.models import Reservation
+from payments.models import nonfailed_payment_attempts
 from purchases.models import PurchaseRequest
 from purchases.services import PurchaseError, _verify_live_hold
 
@@ -115,6 +116,7 @@ def cancel_order(order_id, user_id, using="default") -> OrderCancellationResult:
     orders = Order.objects.using(using).filter(
         purchase_request__user_id=user_id, reservation__user_id=user_id,
     )
+    reconciled_expiry = False
     try:
         with inventory_transaction(using=using, durable=True):
             try:
@@ -132,16 +134,22 @@ def cancel_order(order_id, user_id, using="default") -> OrderCancellationResult:
                 ):
                     raise OrderError("ORDER_CANCELLATION_CONFLICT")
                 expire_orders([reservation.pk], using)
-                order.refresh_from_db(fields=["status"])
+                order.refresh_from_db(fields=["status"], using=using)
                 if intent is not None:
-                    intent.refresh_from_db(fields=["status"])
+                    intent.refresh_from_db(fields=["status"], using=using)
+                reconciled_expiry = order.status == OrderStatus.RECONCILING
 
-            result = _cancellation_result(order, reservation, intent)
-            if result is not None:
-                return result
-            if intent is None:
-                intent = _create_release_intent(order, reservation, using)
+            if not reconciled_expiry:
+                result = _cancellation_result(order, reservation, intent)
+                if result is not None:
+                    return result
+                if nonfailed_payment_attempts(using).filter(reservation=reservation).exists():
+                    raise OrderCancellationDenied("ORDER_PAYMENT_ATTEMPT_EXISTS")
+                if intent is None:
+                    intent = _create_release_intent(order, reservation, using)
 
+        if reconciled_expiry:
+            raise OrderCancellationDenied("ORDER_RECONCILING")
         outcome = coordinate_release_intent(intent.pk, using=using)
     except ReleaseIntentConflict:
         raise OrderError("ORDER_CANCELLATION_CONFLICT") from None
@@ -231,12 +239,13 @@ def _payment_ttl():
 
 
 def _supersede(order):
-    # Stage 2A can only stop unpaid pending orders. Payment integration must also check attempts here.
     if order.status != OrderStatus.PENDING_PAYMENT or order.paid_at is not None:
         raise OrderError("ACTIVE_ORDER_EXISTS")
     if OrderReleaseIntent.objects.filter(
         order=order, status__in=[OrderReleaseIntent.Status.PREPARED, OrderReleaseIntent.Status.DISPATCHING],
     ).exists():
+        raise OrderError("ACTIVE_ORDER_EXISTS")
+    if nonfailed_payment_attempts(order._state.db).filter(reservation_id=order.reservation_id).exists():
         raise OrderError("ACTIVE_ORDER_EXISTS")
     order.status = OrderStatus.SUPERSEDED
     order.save(update_fields=["status", "updated_at"])

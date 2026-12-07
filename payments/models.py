@@ -101,6 +101,10 @@ class PaymentAttempt(models.Model):
         ]
 
 
+def nonfailed_payment_attempts(using):
+    return PaymentAttempt.objects.using(using).exclude(status=PaymentAttemptStatus.FAILED)
+
+
 class PaymentDispatchOutboxStatus(models.TextChoices):
     PENDING = "PENDING", "Pending"
     PUBLISHING = "PUBLISHING", "Publishing"

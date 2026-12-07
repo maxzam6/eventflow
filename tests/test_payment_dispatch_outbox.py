@@ -215,7 +215,8 @@ def test_outbox_migration_reverses_and_reapplies_without_touching_payment_attemp
     attempts = PaymentAttempt.objects.filter(pk=payment_attempt.pk)
     before = attempts.values().get()
     previous = [("payments", "0003_require_dispatching_initial_status")]
-    latest = [("payments", "0004_payment_dispatch_outbox")]
+    outbox_migration = [("payments", "0004_payment_dispatch_outbox")]
+    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     indexes = _outbox_partial_indexes()
     try:
         for _ in range(2):
@@ -225,7 +226,7 @@ def test_outbox_migration_reverses_and_reapplies_without_touching_payment_attemp
                 assert cursor.fetchone() == (None,)
             assert attempts.values().get() == before
 
-            MigrationExecutor(connection).migrate(latest)
+            MigrationExecutor(connection).migrate(outbox_migration)
             assert _outbox_partial_indexes() == indexes
             assert not PaymentDispatchOutbox.objects.exists()
             outbox = PaymentDispatchOutbox.objects.create(payment_attempt=payment_attempt)
