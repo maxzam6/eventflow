@@ -1,6 +1,6 @@
 # Payment Execution Engine 架构评审
 
-**Stage 2C.0-R1.1 — Awaiting Independent Review**。待 Max 与独立架构审查。基线为 `feat/authenticated-admission-v2` 的 `de9d008a84b917173fa1b2e07aa192b71e22896a`。新模型、任务和 Lua 操作均为后续实施项。
+**Stage 2C.0-R1.2 — Awaiting Independent Review**。待 Max 与独立架构审查。基线为 `feat/authenticated-admission-v2` 的 `de9d008a84b917173fa1b2e07aa192b71e22896a`。新模型、任务和 Lua 操作均为后续实施项。
 
 ## 1. 沿用现有系统边界
 
@@ -119,7 +119,7 @@ stateDiagram-v2
 本阶段采用**持 Reservation 行锁，在两条截止时间前完成有效采样，且该授权最终提交**作为裁决规则。PostgreSQL COMMIT 可以跨过截止时间。首次 Redis `consume` 和重放均可在截止后使用原 UUID。两条截止线限制新的授权，已获胜的授权继续占用原扣减。
 
 1. **授权事务**。持有 `inventory_operation()` 的 session 级共享锁，按顺序取行锁。确认原 Order 仍是活动且未付款的 PENDING_PAYMENT，资金证据已关联，Redis HELD 记录的身份、数量、截止时间及 ZSET 分数匹配。检查完库存证据和竞争意图后，在 Reservation 锁内采样 Redis TIME，再用 PostgreSQL `clock_timestamp()` 复核两条截止时间，写入 DISPATCHING、固定 UUID、两条截止线及两侧决策时间。两侧有效样本均须严格早于两条截止线。Redis 以向下取整的 UTC 毫秒比较，避免精度转换把截止延后。锁等待前的时间无效。PG 与 Redis 偏差超出批准阈值或任一时间源无法确认可信时禁止新授权。任一样本超过批准的最大年龄时，在同一锁边界重新采样并重新核验两条截止，无法取得可信新样本则保持 PREPARED。时间证据不足本身不触发补偿。任一可信样本等于截止即视为截止已到。第 9.1 节的 2C.2 前置门禁须批准取样顺序、偏差测量、最大年龄、Provider 容差和告警规则。
-2. **确认后执行**。PG 明确已提交时才允许调用 Redis。COMMIT 回包丢失后换连接重读意图和授权字段。找不到已提交授权时禁止消费，若要重新评估则重新取锁及采样。在线连续操作保留原 session 共享锁，恢复重取。每次 `consume` 前复核持久授权及两道门，按第 4.4 节经可信入口验证回执，原子提交核验记录、CONSUMED、PAID、`paid_at` 与引用该记录的 APPLIED。新授权时钟门禁不会作废已提交的有效授权，恢复仍用原 UUID。Provider I/O 始终在事务和库存锁之外。
+2. **确认后执行**。PG 明确已提交时才允许调用 Redis。`PaymentSuccessIntent.DISPATCHING` 与固定 `consume_operation_id` 从此刻起构成该 Reservation 的持久 PG 隔离；所有同 Reservation 的释放、过期及其他修改路径都必须持行锁检查并拒绝。COMMIT 回包丢失后换连接重读意图和授权字段。找不到已提交授权时禁止消费，若要重新评估则重新取锁及采样。在线连续操作保留原 session 共享锁，恢复重取。每次 `consume` 前复核持久授权及两道门，Lua 首先写入同 UUID 的 Reservation guard，再执行 CONSUMED、回执和 ZREM。按第 4.4 节经可信入口验证回执，原子提交核验记录、CONSUMED、PAID、`paid_at` 与引用该记录的 APPLIED。只有该 PG 事务已提交后，才允许清理 Redis guard；清理失败不影响账本正确性，后续扫描幂等补做。新授权时钟门禁不会作废已提交的有效授权，恢复仍用原 UUID。Provider I/O 始终在事务和库存锁之外。
 3. **竞争保护**。过期路径在同一 Reservation 锁下创建意图、执行 Lua 前都核对消费授权。已有合法过期意图先提交时，消费等待该意图确认。消费授权先提交时，等待中的过期、直接释放和重建规划都保留原扣减。到期扫描排除这些行并监控积压。普通取消已有非失败支付保护，底层 `release_reservation()` 须阻断冲突调用。
 4. **失去资格仍未授权**。可信收款后，若任一截止线已到且无持久消费授权，或合法过期、释放已获胜，保留收款证据和 PaymentAttempt.SUCCEEDED，成功意图转 COMPENSATION_REQUIRED。即使渠道的可信收款时间早于截止，本地截止后才获得可信证据也无法补发或倒填授权。禁止消费、抢回库存或将 Order 标为 PAID，按原收款交人工退款或补偿。原待付款订单只有仍占活动名额时才可进入 RECONCILING。历史 CANCELLED、EXPIRED、SUPERSEDED 及替代订单保持原账本和 `paid_at`。无法判定交付事实时交人工核查。存在持久授权时执行第 4.1 节冻结规则。
 
@@ -136,15 +136,21 @@ stateDiagram-v2
 
 | 操作 | 后续契约 |
 | --- | --- |
-| `consume` 首次 | 在单次 Lua 内按顺序校验维护门、命名空间、Reservation Hash 当前为 HELD、ZSET 原分数，以及原授权 UUID、预留身份、数量、两条截止、原 Redis/PG 决策样本及其锁定条款。校验通过后，同一次 Lua 原子更新 Hash 为 CONSUMED、写入完整 CONSUME 回执并删除对应 ZSET 成员。stock 和原请求哈希保持原值。正常在线回执标记 `REDIS_EXECUTION`，以 Redis TIME 记录 `executed_at_ms`。Lua 出错不会回滚已执行的写入。所有可预见的失败校验须在首个写入之前完成，包括键类型及回执序列化。若脚本异常时已有部分写入，保留 DISPATCHING，由第 4.4 节审计矛盾状态，禁止凭部分变更确认终态。 |
-| `consume` 重试 | 只有 Hash 仍为 CONSUMED、`operation_id`、预留身份、锁定条款和原始授权证据完全一致，且对应 CONSUME 回执完整、一致、ZSET 中无该成员，才原样返回已有回执。单凭 ZSET 成员不存在不能认定消费。其他终态、不同 UUID、缺失或矛盾回执返回明确错误，按第 4.4 节处理。脚本只接受持有账本操作权的内部入口提交的授权。 |
-| `inspect_hold`、`release`、`expire` | 复用 Redis TIME 和现有库存脚本。回执通过 `operation_type` 区分 RELEASE、EXPIRE 和 CONSUME。PG 调度扩展第 4.2 节中的竞争检查及操作归属。 |
+| `consume` 首次 | 在单次 Lua 内按顺序校验全局维护门、命名空间、Reservation Hash 当前为 HELD、ZSET 原分数，以及原授权 UUID、预留身份、数量、两条截止、原 Redis/PG 决策样本及其锁定条款。所有可预见失败校验必须在首个写入前完成，包括相关键类型、现有回执状态和完整回执序列化。通过后，**首个 Redis 写入**是在现有 Reservation Hash 记录中写入 `consume_guard_operation_id=operation_id`，保持状态仍为 HELD；该字段不设 TTL。随后才将记录更新为 CONSUMED、写入完整 CONSUME 回执并删除对应 ZSET 成员。stock 和原请求哈希保持原值。正常在线回执标记 `REDIS_EXECUTION`，以 Redis TIME 记录 `executed_at_ms`。Lua 出错不会回滚已执行的写入，因此首个 guard 写入成功后，任何后续运行时错误或 Worker 终止都会留下可识别的 Reservation 级隔离标记。成功路径也不立即清除此标记，必须等 PostgreSQL 的 APPLIED 事务提交后再清理。 |
+| `consume` 重试 | 若记录为 HELD、guard 与原 `operation_id` 一致、原 ZSET 分数和全部锁定证据仍匹配且不存在消费回执，可在同一 UUID 下继续首次消费；这表示 guard 已写入但消费数据尚未改变。若记录为 CONSUMED、guard 与原 UUID 一致、完整回执及锁定条款一致且 ZSET 中无该成员，则原样返回已有回执。guard 属于其他 UUID、状态组合不完整、回执缺失或矛盾、ZSET 与状态不符时返回 `CONSUME_QUARANTINED`，不得普通重试修补。单凭 ZSET 成员不存在不能认定消费。脚本只接受持有已提交账本授权的内部协调入口提交的操作。 |
+| `inspect_hold`、`release`、`expire`、`due` | `inspect_hold` 可只读返回 guard 供诊断。`release`、`expire` 及未来任何修改同一 Reservation 的 Lua 分支，必须在首个写入前检查 `consume_guard_operation_id`；存在 guard 时返回 `CONSUME_QUARANTINED`，不改变 Hash、ZSET 或 stock。`due` 不派发带 guard 的 Reservation。PG 服务层还必须检查持久化的 DISPATCHING 意图，Redis 检查是第二道防线。回执通过 `operation_type` 区分 RELEASE、EXPIRE 和 CONSUME。 |
+| `clear_consume_quarantine` | 新增仅供库存协调服务调用的幂等清理操作。调用前，协调服务必须从 PostgreSQL 重读并确认对应意图已提交为 APPLIED，且已引用匹配的 ReceiptVerification。Lua 再核对 Reservation 为 CONSUMED、`operation_id` 与 guard UUID 相同、完整 CONSUME 回执一致且 ZSET 中无该成员，才移除 guard。若清理失败或响应丢失，guard 保留或重复清理返回已清理；独立扫描器可在重新核验 APPLIED 后重试。不得在 PREPARED、DISPATCHING 或仅收到 Redis 成功响应时清除。 |
 
-正常成功路径的 Lua 操作对并发命令原子可见。故障注入另行模拟两种运行时失败。场景 A 为 HSET 已写 CONSUMED、写回执失败。场景 B 为 HSET 和回执均已写入、ZREM 失败。两种状态均无有效消费核验记录，不得普通重试为成功，不得确认 APPLIED 或 PAID。发现部分写入后进入现有库存隔离和确认恢复流程，关闭 PostgreSQL 写入门及 Redis 维护门，并保留原授权和原扣减。确认恢复前两道门保持关闭，stock 不得重复扣减或错误增加。若检测时某一道门无法关闭，保留已关闭的门并阻止恢复业务写入，告警后补齐隔离。任何一步都禁止只凭 ZSET 成员缺失确认消费。故障注入限隔离验收，生产 Lua 无注入开关。
+**双层 Reservation 隔离。** 在调用 Redis 前，PostgreSQL 已先提交 `PaymentSuccessIntent.DISPATCHING` 和唯一 `consume_operation_id`；该行是跨进程、跨重启的持久化 PG 隔离依据。所有可能释放、过期或修改同一 Reservation 的 PG 服务路径，必须先锁定 Reservation 行并检查该意图；处于 DISPATCHING 时拒绝操作。Redis 侧在现有 Reservation Hash 中保存 `consume_guard_operation_id`，由 `consume` 的首个写命令建立；所有相关 Lua 写分支检查它。所有库存写脚本只能经受信任的库存协调入口调用，该入口在 Redis I/O 前持有既定 PG 协调锁并检查 PG 意图。Redis guard 缺失而 PG 仍为 DISPATCHING 时也必须失败关闭，不能据此推断 Redis 未执行；先走核验或恢复。该隔离只阻断同一 Reservation，不暂停无关 Reservation 的正常库存操作。
+
+**部分写入与进程终止。** 故障注入覆盖 guard 写入后、CONSUMED Hash 写入后、回执写入后及 ZREM 前的进程强制终止。只要 PG DISPATCHING 已提交，同一 Reservation 的服务层释放、过期和其他变更就持续被阻断；只要 Redis guard 已写入，Lua 侧同样拒绝相关写操作。Worker 不负责、也不需要在异常处理中同步关闭全局维护门。`InventoryControl.writes_paused` 与 Redis 全局 `maintenance` 仍用于命名空间级离线恢复：恢复协调器取得独占 Advisory Lock 后关闭两道门，再执行 `--check`、临时回放和发布。只有隔离范围无法确定、guard 与账本冲突或命名空间整体不可信时才升级为全局隔离。若全局恢复无法关闭其中一道门，保留已关闭的一道并禁止恢复写入。
+
+部分写入或 guard/账本矛盾时，保留 DISPATCHING、原 UUID 和原库存扣减，不得确认 APPLIED 或 PAID。只有 HELD、guard 同 UUID、原 ZSET 分数和全部原始证据一致且没有回执的状态，才允许同 UUID 继续；其他部分状态交第 4.4 节核验或恢复。任何一步都禁止只凭 ZSET 成员缺失确认消费。故障注入限隔离验收，生产 Lua 无注入开关。
 
 ### 4.4 Redis 回执丢失与重建证据
 
-`rebuild_inventory --check` 只读检查操作归属、决策证据、库存快照及竞争终态。确认恢复沿用独占 Advisory Lock、双维护门、临时回放、原子发布和快照核验。验证可用库存等于该票种基准容量减去仍占库存的 HELD 与已 CONSUMED 数量。合法释放、过期各计一次归还，先按现有规则处理待核对的原始请求。
+`rebuild_inventory --check` 只读检查操作归属、决策证据、库存快照及竞争终态。命名空间级确认恢复沿用独占 Advisory Lock、PG `InventoryControl.writes_paused` 与 Redis 全局 `maintenance` 双维护门、临时回放、原子发布和快照核验。两道全局维护门用于离线命名空间恢复，不是单笔 consume 的崩溃保护；单笔保护由第 4.3 节的 PG DISPATCHING 与 Redis Reservation guard 提供。验证可用库存等于该票种基准容量减去仍占库存的 HELD 与已 CONSUMED 数量。合法释放、过期各计一次归还，先按现有规则处理待核对的原始请求。
+**隔离标记核对。** 对 PG 为 DISPATCHING 的每笔消费，`consume_operation_id` 是权威隔离身份；当前 Redis 命名空间中的 `consume_guard_operation_id` 必须与之相同。若 Redis 仍为原始 HELD，且 guard、ZSET、请求及授权证据完全匹配，可按原 UUID 继续；若为完整 CONSUMED 回执，则核验后推进 APPLIED。guard 缺失、UUID 不同或状态组合矛盾时，禁止该 Reservation 的普通释放、过期和消费重试，标记 `--check` 失败并进入受控核验。若 Redis 命名空间确已全量丢失，由恢复计划从 PG DISPATCHING 重建相同 UUID 的 guard；不得把 guard 缺失当作从未执行。PG 已 APPLIED 但 Redis guard 尚存时，先验证 APPLIED 与其原核验记录，再执行第 4.3 节的幂等清理。
 
 **核验责任。** 在线库存协调服务负责从受信任的当前 Redis 命名空间读取和核验原始回执，包括 CONSUMED Hash、ZSET、操作 UUID、预留身份、锁定条款、原决策、来源和 Redis 执行时间。库存恢复组件在独占锁及两道关闭的维护门下，从已提交授权或权威终态生成重建投影，核对本批实际发布结果。恢复遇到完整原始回执时可交在线核验器按原规则验证。PostgreSQL 只验证调用权限、持久证据归属、字段组合和业务状态一致性。外键和哈希都无从证明 Redis 实际执行或发布。
 
@@ -163,11 +169,11 @@ stateDiagram-v2
 
 | 持久状态与 Redis 证据 | 处理及开放条件 |
 | --- | --- |
-| DISPATCHING，完整 CONSUME 回执仍在 | 在线入口核验原回执；已有重建回执须由恢复入口核验原 UUID、Reservation、已完成且核验发布成功的批次、操作成员及目标快照证据。固化对应来源的核验记录，再共同提交业务终态。命令响应丢失也走此路径。stock 原值保留。 |
-| DISPATCHING，Redis 仍是证据一致的 HELD | 原请求、预留身份、分数及票种库存一致且没有竞争终态时，按原采样和同一 UUID 重发已提交的授权。Redis 回到旧快照同样适用。 |
-| 未确认消费遇到局部缺失，或任一状态有矛盾证据 | 局部缺键、CONSUMED Hash 缺回执、回执已写但 ZSET 成员仍在、回执与锁定条款不符及其他终态由 `--check` 报告。维持双维护门和原扣减，交人工核对。局部缺失不能触发全量回放。 |
-| 已确认命名空间全量丢失，PG 为 DISPATCHING | 在独占锁与双维护门下核验原请求账本、Order、Reservation、已提交授权及竞争意图。临时态先按 HELD 计原扣减并排除普通到期，再按原采样和 UUID 重放，库存增量为零。先持久化批次及预期快照摘要，再发布 POSTGRES_REBUILD 回执。核验已发布快照与逐操作证据，提交批次已完成且核验及发布成功，再用同一批次补 PG 核验记录和业务确认。证据不完整或残存数据无法解释时保持维护门。 |
-| PG 已 APPLIED，Redis 回执或投影缺失 | 核验同一交易的 APPLIED、CONSUMED、PAID、已持久化的原确认核验记录及一致的残存账本。构造原 UUID 的 POSTGRES_REBUILD 回执，验证库存及 ZSET 后按批次追加重建核验记录，保留原确认引用。两道维护门在快照和 PostgreSQL 的核验与确认均完成后开放。按 CONSUMED 原账只扣一次，无需再次消费。若 V1 的 PG 核验记录缺失或证据矛盾，保持维护门并升级人工。 |
+| DISPATCHING，完整 CONSUME 回执仍在 | Redis guard 必须与原 `consume_operation_id` 一致。在线入口核验原回执；已有重建回执须由恢复入口核验原 UUID、Reservation、已完成且核验发布成功的批次、操作成员及目标快照证据。固化对应来源的核验记录，再共同提交业务终态。PG APPLIED 提交后才清理 Redis guard；清理失败由扫描器幂等补做。命令响应丢失也走此路径。stock 原值保留。 |
+| DISPATCHING，Redis 仍是证据一致的 HELD | `consume_guard_operation_id` 必须与原 UUID 一致，且原请求、预留身份、分数及票种库存一致、没有消费回执或竞争终态时，才可按同一 UUID 继续已提交授权。若 guard 缺失或不匹配，禁止普通重试并转受控恢复；Redis 命名空间全量丢失时由恢复计划重建 guard 后再继续。 |
+| 未确认消费遇到局部缺失，或任一状态有矛盾证据 | guard 与 PG DISPATCHING 保留，普通服务层及 Lua 写操作均阻断该 Reservation。局部缺键、CONSUMED Hash 缺回执、回执已写但 ZSET 成员仍在、guard 与账本不符、回执与锁定条款不符及其他终态由 `--check` 报告。不得普通重试修补，不得因此触发全量回放；受控离线核验时才取得独占锁并关闭双维护门。 |
+| 已确认命名空间全量丢失，PG 为 DISPATCHING | 在独占锁与双维护门下核验原请求账本、Order、Reservation、已提交授权及竞争意图。临时态先按 HELD 计原扣减并排除普通到期，并在目标 Reservation 记录中重建与 `consume_operation_id` 相同的 guard，再按原采样和 UUID 重放，库存增量为零。先持久化批次及预期快照摘要，再发布 POSTGRES_REBUILD 回执。核验已发布快照与逐操作证据，提交批次已完成且核验及发布成功，再用同一批次补 PG 核验记录和业务确认。PG APPLIED 提交后才可清理 guard。证据不完整或残存数据无法解释时保持维护门。 |
+| PG 已 APPLIED，Redis 回执或投影缺失 | 核验同一交易的 APPLIED、CONSUMED、PAID、已持久化的原确认核验记录及一致的残存账本。构造原 UUID 的 POSTGRES_REBUILD 回执，验证库存及 ZSET 后按批次追加重建核验记录，保留原确认引用。若残存 Reservation 带有同 UUID guard，验证 APPLIED 和原核验记录后清理；若无 guard，不凭空补造。两道维护门在快照和 PostgreSQL 的核验与确认均完成后开放。按 CONSUMED 原账只扣一次，无需再次消费。若 V1 的 PG 核验记录缺失或证据矛盾，保持维护门并升级人工。 |
 
 只有确认受影响数据范围及 PG 账本完整，才使用全量丢失分支。快照发布后 PG 确认失败时保持两道维护门。重新核验已发布的来源、原 UUID、命名空间和匹配的持久批次摘要后幂等补确认。批次或实际快照不符时保留维护状态，交人工核查。PG 提交响应丢失时先重读 APPLIED、其引用的核验记录和同一业务终态，再决定是否重试。老账本中无操作证据的 CONSUMED 保留既有容量规则。
 
@@ -196,13 +202,16 @@ sequenceDiagram
     W->>P: 取得库存共享 session 锁与相关行锁
     W->>R: 复核 HELD、ZSET 和 Redis TIME
     W->>P: 持锁在截止前采样，提交 DISPATCHING 与固定消费 UUID
-    Note over W,P: 即使 COMMIT 跨过截止，最终提交的授权仍可用原 UUID 执行
+    Note over W,P: 即使 COMMIT 跨过截止，最终提交的授权仍可用原 UUID 执行；DISPATCHING 同时成为 PG 持久隔离标记
     W->>P: 重新锁行并核对已提交授权
     W->>V: 在同一库存协调边界内提交已持久化的原 UUID 和授权证据
-    V->>R: consume(原 UUID 和锁定条款)
-    R-->>V: 原子写 CONSUMED 和 REDIS_EXECUTION 回执、移除 ZSET，stock 原值
+    V->>R: consume 首先写入 Reservation guard(operation UUID)
+    V->>R: 写 CONSUMED、完整回执并移除 ZSET，stock 原值；guard 保留
+    R-->>V: 返回原 UUID 的 CONSUME 回执
     V->>V: 核对 Redis 事实及原授权，生成核验内容与哈希
     V->>P: 以在线核验身份追加 REDIS_EXECUTION，同事务提交 CONSUMED、PAID、paid_at 和 APPLIED
+    Note over V,R: 仅在 PG APPLIED 已提交后，才清理 Redis guard；失败由扫描器补做
+    V->>R: clear_consume_quarantine(原 UUID)
     V-->>W: PG 已提交确认
     W-->>B: 确认任务
 ```
@@ -286,8 +295,8 @@ sequenceDiagram
 
 | 场景 | PostgreSQL 持久状态 | Redis 库存状态 | Provider 资金事实 | 重试与恢复 | 人工介入 | 退款或补偿 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **A. Provider 成功，consume 失败** | SUCCEEDED + PREPARED 表示尚无消费授权。SUCCEEDED + DISPATCHING 表示授权已提交。Order 尚未 PAID。 | HELD、不可读或写入结果不确定。 | 已确认收款。 | PREPARED 重核资格，超过截止且无授权时禁止发起消费。DISPATCHING 先核验原 UUID 及回执。证据一致且仍 HELD 时按原授权重试。HSET 后写回执失败、已写回执但 ZREM 失败均视为部分写入，保留两道门，无 APPLIED、PAID 或 stock 变化，仅核验或恢复。 | 证据矛盾、库存维护持续或恢复超过 SLA。 | PREPARED 且确定无法交付时进入补偿。DISPATCHING 在 V1 保持扣减与原授权，冻结并升级，禁止先退款。 |
-| **B. Redis consume 成功，PG 提交失败** | SUCCEEDED + DISPATCHING。确认事务未提交时 Reservation 仍 HELD，Order 未 PAID，事务内核验记录也未落库。提交响应丢失时先重读 APPLIED、其核验记录及业务终态。 | CONSUMED，带固定 UUID 回执，ZSET 无该成员，stock 原值。 | 已确认收款。 | 按第 4.4 节核验原回执、确认全量丢失后重放，或在部分丢失时保持维护门。全量丢失时，先登记候选快照批次，再按同一 UUID 发布 POSTGRES_REBUILD。恢复须先提交已完成、快照核验且发布成功的批次及逐操作证据，再由对应受限身份写核验记录。错配、未完成或未发布批次及越权写入不能确认 APPLIED。快照发布后若 PG 确认失败，保持双门，重读核验快照与该批次后补记。首次核验记录与业务终态原子提交。对已 APPLIED 的投影重建另追加核验记录，并保留原确认引用。 | 仅在账本或回执冲突时介入。 | 合法消费恢复完成后关闭交付待办。 |
+| **A. Provider 成功，consume 失败** | SUCCEEDED + PREPARED 表示尚无消费授权。SUCCEEDED + DISPATCHING 表示授权已提交，且 PG 隔离持续有效。Order 尚未 PAID。 | HELD/CONSUMED 部分状态可能存在；Reservation Hash 中的 guard 与 PG 意图共同标识隔离。 | 已确认收款。 | PREPARED 重核资格，超过截止且无授权时禁止发起消费。DISPATCHING 先核验原 UUID、guard 和回执。guard 同 UUID 且状态仍为证据一致的 HELD 时可继续原操作；其他部分状态禁止普通重试。Worker 被强制终止也不影响 PG guard；已有 Redis guard 时 Lua 侧同步阻断。仅同一 Reservation 被隔离，无需 Worker 关闭全局维护门；范围不明或账本矛盾时才由恢复协调器启用双全局门。无 APPLIED、PAID 或 stock 变化。 | guard/账本冲突、局部状态无法核验或恢复超过 SLA。 | PREPARED 且确定无法交付时进入补偿。DISPATCHING 在 V1 保持扣减与原授权，冻结并升级，禁止先退款。 |
+| **B. Redis consume 成功，PG 提交失败** | SUCCEEDED + DISPATCHING。确认事务未提交时 Reservation 仍 HELD（若只完成部分 Redis 写入则以 guard 隔离），Order 未 PAID，事务内核验记录也未落库。提交响应丢失时先重读 APPLIED、其核验记录及业务终态。 | CONSUMED，带固定 UUID 回执和仍保留的 guard，ZSET 无该成员，stock 原值。 | 已确认收款。 | guard 阻断同 Reservation 的释放、过期及其他 Lua 写操作。按第 4.4 节核验原回执；确认全量丢失后，恢复按原授权重建 guard 并重放，部分状态则保持该 Reservation 隔离。命名空间级恢复才使用双全局门。恢复须先提交已完成、快照核验且发布成功的批次及逐操作证据，再由对应受限身份写核验记录。错配、未完成或未发布批次及越权写入不能确认 APPLIED。首次核验记录与业务终态原子提交。PG APPLIED 提交后清理 guard；清理失败由扫描器幂等补做。对已 APPLIED 的投影重建另追加核验记录，并保留原确认引用。 | 仅在账本或回执冲突时介入。 | 合法消费恢复完成后关闭交付待办。 |
 | **C. 本地首次可信确认在截止后** | 无已提交授权时，保留收款证据及 SUCCEEDED，成功意图进入 COMPENSATION_REQUIRED，Order 禁止转 PAID。仅实际过期才由原过期流程结清 Reservation。截止前采样且最终提交的授权仍有效。 | 若仅 Order 到期，HELD 继续走原预留时限。预留过期获胜时按原 EXPIRE 回执归还一次。已有有效授权时保留原扣减。 | Provider 可在截止前已经收款。渠道收款时间不授予消费权。Provider 仍未决时继续查证。 | 无授权时只用原 Key 查询或确认资金，禁止消费及发起新扣款。有授权时只执行或重放原 UUID。若时钟失信且没有可信的截止事实，则保持 PREPARED，暂停新授权并复核。确证终局未扣款且实际预留已过期，符合条件时才结清 RECONCILING。 | 截止后确认收款且无授权、长期未知或证据矛盾。 | 无授权的可信收款交人工退款或补偿。已有授权的异常沿用冻结规则。 |
 | **D. Provider 成功，但 Reservation 已释放** | 独立提交原交易的收款证据，再确认本地支付状态。若实际收款证据已归属另一订单、历史唯一约束或终态阻止确认，保留原证据和冲突观测，转人工核查。阻止第二订单自动成功、消费和新扣款。保留原订单、替代订单和原 ReleaseIntent。 | RELEASED，复核原回执及库存。 | 已确认收款，可能来自历史冲突。 | 只查询和核对原交易归属及交付证据。释放终态禁止消费。 | 需要核实原交易、替代订单及实际交付。 | 经核查无法交付时进入补偿，使用独立退款账本。 |
 | **E. Worker 崩溃** | 无发送标记时只有执行租约。有标记而无结果时为可能已发送。资金结果和消费授权已提交时，各自由账本继续推进。 | 取决于崩溃点，从 HELD 到可核验的 CONSUMED。 | INSERT 不授予发送权限。受控 UPDATE 未提交时可重新核验资格，有持久标记或历史证据不足时查证原账户。 | Beat 接管过期租约。可信的未发送尝试重新验证资格后可首次发送。有标记则走 UNKNOWN/查询，扫描拾回已提交的收款观测。有消费授权则续办原 UUID。核验与终态确认按第 4.4 节查验提交结果，使用原核验记录或幂等补确认。 | 渠道无法查询或库存证据互相矛盾。 | 无消费授权且确定无法交付时可进入补偿。已有授权适用 V1 冻结规则。 |
@@ -333,6 +342,7 @@ sequenceDiagram
 | PaymentAttempt INSERT / UPDATE 触发器 | 保留现有 `payments_guard_attempt_write()` 保护并扩展。INSERT 允许账户预绑定，强制全部首发列为空，即使提供完整组也拒绝。UPDATE 用 `IS DISTINCT FROM` 拒绝清空或替换已绑定账户，首发写入后拒绝逐列改写标记及全部条款。首次授权只能经执行 Dispatcher 的受控 UPDATE，同一事务复核闸门、有效租约及原资格，再一次写齐。 |
 | 首发授权数据库权限 | 运行角色不拥有表或受控函数。取消能绕过列保护的表级 UPDATE 授权，仅授予各角色所需普通列权限。仅受控授权函数可更新首发字段组，仅授权 Dispatcher 身份可执行，遵循下方函数和角色约束。现有 Broker 发布路径无发放权限。 |
 | 入库前金额精度 | 36/3 字段和已存锁定条款约束沿用。定宽 NUMERIC 可能先量化，因此行 CHECK 或事后验证不能兜底原始精度。第 3.2 节的 Decimal 校验必须在报价和订单的受支持写入路径中先执行。 |
+| 消费授权的 Reservation 隔离 | 在调用 Redis 前先提交 `PaymentSuccessIntent.DISPATCHING` 和固定 `consume_operation_id`，作为跨进程、跨重启的 PG 持久隔离标记。任何可能释放、过期或修改该 Reservation 的服务路径（含取消、过期派发器、批量扫描及恢复规划）必须先锁定 Reservation 行并检查关联意图；DISPATCHING 时拒绝 Redis 写操作。该检查必须发生在 Redis I/O 前，不能只依赖提交时延迟约束，因为 PostgreSQL 无法回滚已发生的 Redis 写入。该 guard 仅隔离对应 Reservation，不暂停无关库存操作。 |
 | 收款证据唯一归属与观测保护 | 收款标识列均 `NOT NULL`。CHECK 拒绝空字符串、首尾空白和任意位置控制字符，固定 Unicode 空白及控制字符判定规则，使其与 Adapter 通用校验一致。渠道专属格式由相应 Adapter 验证。`UNIQUE (provider_account_ref, provider_collection_id)` 和 `PaymentSuccessIntent.collection_evidence_id NOT NULL UNIQUE` 外键保证单笔证据归属。可信观测与规范证据禁止 UPDATE/DELETE，另存处理状态。保留原始、规范 ID 及规则版本的审计关联和冲突观测。 |
 | ReceiptVerification 约束 | 独立主键，`operation_id`、`reservation_id`、`receipt_source`、`receipt_payload_hash`、PG 生成的 `verified_at`、`canonicalization_version` 和规范内容非空。SHA-256 摘要长度为 32 字节。保留 `(operation_id, reservation_id)` 对授权的复合外键、`executed_at_ms`、`rebuilt_at_ms`、`recovery_batch_id` 来源及时间 CHECK。原始来源每操作一条、重建每操作每批次一条，以部分 UNIQUE 保证。拒绝 UPDATE/DELETE，关联外键禁止级联删除。 |
 | 受限核验函数与角色 | 核验表对普通 Payment Worker 无直接 INSERT、UPDATE、DELETE 授权。在线核验角色和恢复角色分别只能执行自己的追加函数，互不继承，函数内固定来源和 PG `verified_at`，按版本生成或校验可信输入的规范内容及哈希。函数所有者为专用无登录、非超级用户角色，权限限定到相应写路径。 |
@@ -340,8 +350,8 @@ sequenceDiagram
 | 成功意图复合外键 | 输入引用 `(payment_attempt_id, order_id, reservation_id)` 必须匹配 PaymentAttempt 的 `(id, order_id, reservation_id)`，以对应的非部分 UNIQUE 支撑。沿用 Attempt 对 Order、Reservation 的既有复合约束。确认事务核验意图对应规范证据的原账户、原 Key、金额和币种与 PaymentAttempt 一致，提交时触发器复核持久化条款。 |
 | 成功意图 CHECK | 状态只允许矩阵中的四种。PREPARED、COMPENSATION_REQUIRED 的授权字段必须全空。DISPATCHING、APPLIED 的授权字段必须齐全，包括 `consume_operation_id`、预留条款、两条截止线、两侧决策采样及授权事务标识。金额、数量和时间使用明确的非空条件，且两侧有效样本均严格早于两条截止。APPLIED 必须填写 `applied_receipt_verification_id` 并以外键引用核验账本主键，其余状态该字段为空。CHECK 只验证本行。 |
 | 唯一消费授权 | `UNIQUE (payment_attempt_id)` 保证一笔尝试仅一个意图。`UNIQUE (consume_operation_id) WHERE consume_operation_id IS NOT NULL` 保证操作 UUID 唯一。`UNIQUE (reservation_id) WHERE status IN ('DISPATCHING', 'APPLIED')` 防止同一 Reservation 存在两个有效授权，已 APPLIED 继续占用名额。 |
-| 成功意图 BEFORE 触发器 | INSERT 只接收 PREPARED。UPDATE 强制第 4.1 节矩阵，身份和证据关联写入后不可变。仅 PREPARED → DISPATCHING 可写入完整授权，由触发器以 `pg_current_xact_id()` 记录授权事务 ID，后续所有授权字段保持原值。APPLIED 触发器拒绝与授权事务 ID 相同的当前事务。进入 APPLIED 时首次填写的原确认核验记录引用之后禁止交换或清空。独立的 `BEFORE UPDATE OF status` 可强制显式状态写入矩阵，普通元数据更新可省略 status。DELETE 拒绝删除受保护账本行，避免撤销授权或释放唯一名额。 |
-| 跨账本延迟约束触发器 | 在 PaymentSuccessIntent、PaymentAttempt、Order、Reservation 和消费回执核验账本建立 `AFTER ROW`、`DEFERRABLE INITIALLY DEFERRED` 约束触发器，提交时重读最终状态。意图的唯一规范收款证据须匹配原 Attempt UUID、账户、金额和币种，且 Attempt 为 SUCCEEDED。纳入 V1 的 Attempt 首次确认 SUCCEEDED 时，须同事务建立匹配的 PREPARED 意图。核验行须匹配意图的原消费 UUID、Reservation 及持久化授权条款和来源规则。重建行还须关联同一操作与 Reservation 的批次成员，并核对已成功完成、快照核验通过、已发布及发布时间已记录的批次。匹配目标命名空间及逐操作快照证据。APPLIED 必须引用符合来源规则且匹配同一 UUID 和 Reservation 的核验行，并同时有 Reservation CONSUMED 和 Order PAID、`paid_at IS NOT NULL`。纳入 V1 的 Order 新置 PAID 或 Reservation 因支付新置 CONSUMED 时，反向要求同一 APPLIED 与其核验记录。DISPATCHING 保持原 HELD 和未付款 PENDING_PAYMENT，禁止过期或释放提交。持原 Reservation 行锁串行化授权、确认与冲突检查。触发器只验证持久化记录和业务状态，Redis 回执真实性由可信核验入口负责。 |
+| 成功意图 BEFORE 触发器 | INSERT 只接收 PREPARED。UPDATE 强制第 4.1 节矩阵，身份和证据关联写入后不可变。仅 PREPARED → DISPATCHING 可写入完整授权，由触发器以 `pg_current_xact_id()` 记录授权事务 ID，后续所有授权字段保持原值。DISPATCHING 在 APPLIED 提交前持续作为 PG Reservation 隔离标记，不得清空、回退或改绑。APPLIED 触发器拒绝与授权事务 ID 相同的当前事务。进入 APPLIED 时首次填写的原确认核验记录引用之后禁止交换或清空。独立的 `BEFORE UPDATE OF status` 可强制显式状态写入矩阵，普通元数据更新可省略 status。DELETE 拒绝删除受保护账本行，避免撤销授权或释放唯一名额。 |
+| 跨账本延迟约束触发器 | 在 PaymentSuccessIntent、PaymentAttempt、Order、Reservation 和消费回执核验账本建立 `AFTER ROW`、`DEFERRABLE INITIALLY DEFERRED` 约束触发器，提交时重读最终状态。意图的唯一规范收款证据须匹配原 Attempt UUID、账户、金额和币种，且 Attempt 为 SUCCEEDED。纳入 V1 的 Attempt 首次确认 SUCCEEDED 时，须同事务建立匹配的 PREPARED 意图。核验行须匹配意图的原消费 UUID、Reservation 及持久化授权条款和来源规则。重建行还须关联同一操作与 Reservation 的批次成员，并核对已成功完成、快照核验通过、已发布及发布时间已记录的批次。匹配目标命名空间及逐操作快照证据。APPLIED 必须引用符合来源规则且匹配同一 UUID 和 Reservation 的核验行，并同时有 Reservation CONSUMED 和 Order PAID、`paid_at IS NOT NULL`。纳入 V1 的 Order 新置 PAID 或 Reservation 因支付新置 CONSUMED 时，反向要求同一 APPLIED 与其核验记录。DISPATCHING 保持原 HELD 和未付款 PENDING_PAYMENT，禁止过期或释放提交；所有相应服务路径仍须在 Redis I/O 前检查 PG guard。持原 Reservation 行锁串行化授权、确认与冲突检查。触发器只验证持久化记录和业务状态，Redis 回执真实性由可信核验入口负责。 |
 
 线上协议先提交 DISPATCHING，再执行并由可信入口核验回执，随后在一个 PostgreSQL 事务固化核验记录及三项业务终态。延迟约束允许按锁顺序写入，提交时拒绝缺失或错配核验记录、终态拆分及后续破坏组合。SQL CHECK 无法验证跨行数据或 Redis 执行，部分索引只负责唯一性。Redis 回执通过库存协调与恢复核验。应用数据库角色无权禁用触发器、TRUNCATE 这些账本或改 DDL。 [PostgreSQL CHECK、UNIQUE 和外键](https://www.postgresql.org/docs/17/ddl-constraints.html) · [PostgreSQL 约束触发器](https://www.postgresql.org/docs/17/sql-createtrigger.html) · [PostgreSQL 部分索引](https://www.postgresql.org/docs/17/indexes-partial.html) · [PostgreSQL 事务 ID](https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-PG-SNAPSHOT)
 
@@ -349,14 +359,18 @@ sequenceDiagram
 
 ### 7.5 Redis 变更清单
 
-新增可重放的 `consume`，依据第 4.3 节原子更新 HELD Hash、写消费回执并删除成员，stock 不变。复用 `inspect_hold` 的 TIME/索引证据、现有门与 namespace 检查。重建和审计扩展对 `operation_type=CONSUME` 的识别，按第 4.4 节记录和验证回执来源。保留 `reserve`、`release`、`expire` 对 stock、ZSET 和原请求结果的现有契约。
+在现有 Reservation Hash JSON 记录中新增可空 `consume_guard_operation_id` 字段，不新增全局停写键。`consume` 首先将该字段写为原 `operation_id`，保持 HELD 状态，再写 CONSUMED 与完整回执并移除 ZSET 成员；成功返回后 guard 继续保留，stock 不变。所有 Lua 写分支（至少 `release`、`expire`、`consume` 及未来同 Reservation 修改操作）在首个写入前检查 guard；存在 guard 且非同 UUID 的合法续办时返回 `CONSUME_QUARANTINED`，不得改变 Hash、ZSET 或 stock。`due` 不派发带 guard 的 Reservation，`inspect_hold` 可只读暴露 guard。
+
+新增内部 `clear_consume_quarantine` 操作，只能由库存协调服务在确认 PostgreSQL APPLIED 与原 ReceiptVerification 已提交后调用；Lua 再验证 CONSUMED、原操作 UUID、完整回执及 ZSET 缺席后清除 guard。清理失败时 guard 保留，后续扫描器重读 PG APPLIED 后幂等重试。PG 为 DISPATCHING 但 Redis guard 缺失时，服务层仍失败关闭并交恢复流程，绝不把缺失标记解释为未执行。恢复重建时为每笔 DISPATCHING 授权重建同 UUID guard。
+
+所有变更脚本沿用全局 `maintenance` 检查和 namespace 校验。`InventoryControl.writes_paused` 与 Redis 全局 `maintenance` 仅用于独占锁下的命名空间级恢复；普通单笔消费失败不关闭全局门，因此不影响无关 Reservation。复用 `inspect_hold` 的 TIME/索引证据。重建和审计扩展对 `operation_type=CONSUME` 的识别，按第 4.4 节记录和验证回执来源。保留 `reserve`、`release`、`expire` 对 stock、ZSET 和原请求结果的现有契约。
 
 ## 8. 分阶段实现与验收
 
 | 阶段 | 实施范围 | 验收标准 |
 | --- | --- | --- |
 | **2C.1 执行基础及 Adapter 合同** | M1、注册任务、短事务领取失效租约、原账户绑定、首次发送标记、渠道截止与 Provider Emulator Adapter。 | 用独立 PG 连接与真实 Redis Broker 验证双 Worker、旧令牌业务写入被拒、Provider I/O 在事务外、同账户同 UUID 去重。注入发送标记前后中断及超时。覆盖 ORM INSERT、原生 SQL INSERT 拒绝完整或半填首发组，接受预绑定账户且首发组全空。覆盖 ORM UPDATE（含 save）、QuerySet.update、原生 SQL UPDATE，拒绝普通角色发放首发、缺账户或半填、改写或清空原账户及条款。用两个独立连接并发尝试发放与改写，验证只有一次受控更新成立且失败连接无法覆盖原字段。切换默认商户后仍用原账户查询。暂停旧 Worker、关闭闸门后再唤醒，确认无新权限，原权限可追踪，原受理截止后渠道拒绝首发。验证同一支付单号在同账户并发冲突、不同账户及环境可共存。用合成规则覆盖零位、两位、三位币种精确换算，并拒绝不支持币种、四位及以上有效小数、不满足增量及越界金额。在第一次报价、修订报价及 Order 持久化前验证 36/3 上下界、拒绝浮点和四位有效小数、精确接受 `10.1200` 并拒绝 `10.1201`。验证金额拒绝发生在数据库写入前，Adapter 拒绝时不写发送标记、不调用 Emulator。 |
-| **2C.2 收款证据、消费与库存恢复** | 第 9.1 节时钟参数人工门禁通过后实施 M2，含收款证据、成功意图、授权、Lua、核验账本和恢复。 | 注入失效租约迟到成功、证据提交后崩溃、另一笔 SUCCEEDED 占位、同账户单号冲突、同一收款跨订单并发归属冲突，以及 V1 拒绝部分或多笔 capture 聚合。旧 Worker 仅追加一次有效观测，无法修改状态、租约或账本。当前持有人拾回观测，无合法归属时保留冲突证据并阻断新尝试。以 ORM、QuerySet.update、原生 SQL 验证全部初始状态和矩阵组合、授权 UUID 及字段不可变、复合外键、两连接竞争授权、同事务授予授权并确认 APPLIED 被拒，业务终态拆分提交、缺失或错配核验记录及后续逆改被拒。验证普通角色无法直接 INSERT、UPDATE 或 DELETE 核验记录，PUBLIC 无执行权限，在线和恢复角色不能调用对方入口。覆盖伪造来源、请求提供核验时间、搜索路径与临时对象旁路、无效规范版本或摘要，验证均不能写入假记录。 |
+| **2C.2 收款证据、消费与库存恢复** | 第 9.1 节时钟参数人工门禁通过后实施 M2，含收款证据、成功意图、授权、Reservation 级隔离 guard、Lua、核验账本和恢复。 | 注入失效租约迟到成功、证据提交后崩溃、另一笔 SUCCEEDED 占位、同账户单号冲突、同一收款跨订单并发归属冲突，以及 V1 拒绝部分或多笔 capture 聚合。旧 Worker 仅追加一次有效观测，无法修改状态、租约或账本。当前持有人拾回观测，无合法归属时保留冲突证据并阻断新尝试。以 ORM、QuerySet.update、原生 SQL 验证全部初始状态和矩阵组合、授权 UUID 及字段不可变、复合外键、两连接竞争授权、同事务授予授权并确认 APPLIED 被拒，业务终态拆分提交、缺失或错配核验记录及后续逆改被拒。验证所有释放、过期、批量扫描路径在 Redis I/O 前检查 PG DISPATCHING；所有 Lua 写分支检查 Redis guard；同 Reservation 被隔离而无关 Reservation 仍可操作。分别在 guard 写入后、CONSUMED 写入后、回执写入后和 ZREM 前用 SIGKILL 终止 Worker，验证 PG/Redis guard 保留、普通操作拒绝、无 APPLIED/PAID 且 stock 不变。覆盖 PG guard 已提交但 Redis guard 尚未写入、Redis guard 丢失、PG APPLIED 提交响应丢失、guard 清理失败及扫描器补清理。验证普通角色无法直接 INSERT、UPDATE 或 DELETE 核验记录，PUBLIC 无执行权限，在线和恢复角色不能调用对方入口。覆盖伪造来源、请求提供核验时间、搜索路径与临时对象旁路、无效规范版本或摘要，验证均不能写入假记录。 |
 | **2C.3 调度、对账与人工补偿** | PUBLISHED 丢失拾回、收款观测扫描、旧租约接管、定时查询、发送排空及补偿队列。 | 注入 Broker 丢消息、查询不可用和普通未找到，保持 UNKNOWN 可恢复。验证关闸后已发放的请求仍可能被受理，权限关闭、受理排空和资金结清分别计量。重放迟到成功观测不新建补偿，原订单、替代订单和原释放回执保持原账。有授权的异常不会进入退款待办，库存扣减持续保留。 |
 | **2C.4 集成演练与启用验收** | 隔离环境的 Beat、专用 Worker、Dispatcher、真实 PG/Redis 与 Provider Emulator，真实扣款开关继续关闭。 | 端到端通过 A–H，独立追溯账本、收款、库存回执及补偿。验证迁移正反向、旧数据、历史冲突审计、两道维护门、故障注入及全量业务回归。第 9.2 节的渠道能力与所有前置验收通过后，提交人工启用申请。 |
 
@@ -368,8 +382,8 @@ sequenceDiagram
 | 锁内有效采样在两条截止前，PG COMMIT 跨截止，首次 consume 也在截止后 | 已提交授权获胜。并发过期、释放及库存重建核对该授权后保留原扣减。首次执行及重放只接受原 UUID，最终以一次 PG 事务保存回执核验记录和三项状态，无额外归还。 |
 | 拿锁后已到截止、任一采样等于截止、采样后回滚或 COMMIT 响应丢失 | 无已提交授权时禁止 consume，重新评估须重新采样。COMMIT 响应丢失时分别覆盖确认已提交与未提交。前者只推进原 UUID，后者在截止后进入无授权补偿。 |
 | Redis 写成功但 PG 确认失败、局部缺失、全量丢失及 APPLIED 回执缺失 | 核验仍存在的 REDIS_EXECUTION 原始回执与执行时间。局部未决丢失及矛盾证据保留双门。全量丢失按原授权重放，APPLIED 回执缺失按权威账本重建，两者均记录 POSTGRES_REBUILD、原 UUID、批次与重建时间，不虚构在线执行时间。注入快照发布后、PG 核验前崩溃，验证完整证据可幂等补记。已存在批次但无对应操作、Reservation 错配、批次失败、未完成、未发布、快照核验未过、摘要或发布时间证据不符时，拒绝重建核验及 APPLIED，保持双门。逐阶段验证 stock、ZSET、原请求、核验记录、原 APPLIED 引用与三项 PG 终态。 |
-| Redis 原子性及可重放边界 | 断言首次 consume 原子更新 HELD Hash、写 CONSUME 回执并移除 ZSET 成员，stock 不变。同 UUID 一致时原样重放。仅缺 ZSET 成员、Hash 非 CONSUMED、Hash 已写但 ZSET 尚未移除、错误 UUID、条款或原决策证据不符、回执残缺均不得补确认。 |
-| Lua 运行时部分写入注入 | 在独立于生产脚本的隔离环境执行 A：HSET 已提交、回执写入出错，以及 B：HSET 与回执均提交、ZREM 出错。验证先前写入未回滚、两道维护门保持关闭、普通重试无法确认、APPLIED/PAID 不出现、stock 不增加或重复扣减，只能经明确核验或确认恢复继续。 |
+| Redis 原子性及可重放边界 | 断言首次 consume 的首个写入是现有 Reservation Hash 的 guard 字段，随后才更新 CONSUMED、完整回执并移除 ZSET 成员，stock 不变。相同 UUID 且状态为 HELD、原 ZSET/证据完整时可继续；CONSUMED、完整回执和 ZSET 缺席时原样重放。仅缺 ZSET 成员、guard 与 PG 不匹配、Hash 已写但回执缺失、回执已写但 ZSET 尚未移除、错误 UUID、条款或原决策证据不符、回执残缺均不得补确认。 |
+| Lua 运行时部分写入注入 | 在独立于生产脚本的隔离环境执行 A：Reservation guard 写入后终止 Worker；B：guard 与 CONSUMED Hash 写入后终止；C：回执写入后、ZREM 前终止；D：清理 guard 时终止。验证 Redis Lua 不回滚已写命令，PG DISPATCHING 与已写 Redis guard 均持续隔离同一 Reservation；释放、过期和重复消费均被拒绝，无关 Reservation 仍可操作。A 仅在 HELD、guard 同 UUID、原 ZSET 和证据完整时允许同 UUID 续办；其他部分组合必须核验或恢复。APPLIED/PAID 不提前出现，stock 不增加或重复扣减。PG APPLIED 提交前绝不清理 guard；提交后清理失败可幂等补做。仅命名空间级恢复使用双全局维护门。 |
 | 回执规范化与历史兼容 | 同版本同内容的哈希稳定。伪造来源、时间或摘要时拒绝。新增版本后验证旧记录按旧版编码及哈希解析，数据库阻止替换版本、摘要或内容。 |
 | 时钟偏差、样本年龄与 Provider 容差 | 用已批准配置覆盖每个阈值上下及等值、不可信或不可用时钟、锁等待导致样本过期、Redis 毫秒取整及任一时钟恰好等于截止。断言失去可信度时禁止新授权且保持 PREPARED。过期重采需分别覆盖可信新样本仍在截止前、恰好到截止、已过截止及始终取不到可信样本。已有合法授权只用原 UUID 恢复。验证 Provider 容差用于受理和排空，告警在批准边界触发。 |
 | 收款与核验记录冲突 | 覆盖同一实际收款跨订单并发、空串、首尾空白、嵌入控制字符和无效渠道 ID，验证 Adapter 与数据库通用规则一致且拒绝悄悄转换。审计可追溯原始值、规范值与规则版本。覆盖账户或原 Key、金额或币种不符、部分及多笔 capture，包括多笔合计足额和其中一笔已足额。第二订单不得自动确认或消费。覆盖缺核验行、错 UUID 或 Reservation、错授权、直接篡改以及重建带伪造原执行时间，拒绝 APPLIED 并保留人工核查证据。 |
@@ -381,7 +395,7 @@ sequenceDiagram
 1. **截止裁决已确认。** 本地库存截止优先。截止后才获得可信收款且无已提交授权时保留收款并人工补偿。截止前有效采样且最终提交的授权沿原 UUID 继续执行。
 2. **账本拟采用数据库级保护。** 渠道单号按稳定账户身份唯一，独立收款观测可在旧 Worker 租约失效后追加。成功意图按第 4.1 节矩阵和第 7.4 节约束推进。需要人工审查历史账户回填与 V1 终态约束覆盖的迁移方案。
 3. **V1 补偿边界。** 已授权异常冻结并升级，无授权且确定无法交付的收款进入人工待办。待批准自动退款范围、人工待办权限、证据保存周期，以及未来是否引入带 Redis 栅栏的撤销协议。
-4. **恢复 SLA 与维护范围。** 确定 UNKNOWN、待处理收款、长期消费冻结的告警窗口与负责人，以及认定 Redis 库存命名空间全量丢失所需证据。重建回执来源、逐操作批次证据和发布核验必须独立可审计。另需评审核验身份在执行与恢复进程间的权限隔离、批次证据保留方案及历史规范化版本支持。
+4. **恢复 SLA 与维护范围。** 确定 UNKNOWN、待处理收款、Reservation 级消费隔离长期未收敛及全局库存维护的告警窗口与负责人，以及认定 Redis 库存命名空间全量丢失所需证据。重建回执来源、逐操作批次证据、guard 恢复与发布核验必须独立可审计。另需评审核验身份在执行与恢复进程间的权限隔离、批次证据保留方案及历史规范化版本支持。
 
 **Stage 2C.2 开始前的人工决策门禁。** 以下参数均未确定，必须由 Max 批准并记录采样方法、适用渠道及边界语义后才能开始 2C.2。未获批准不得用默认值发放新授权。
 
