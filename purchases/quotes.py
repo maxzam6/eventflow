@@ -74,6 +74,20 @@ def get_rate(original_currency, target_currency):
     return Rate(value, "OPEN_EXCHANGE_RATES", observed_at, expires_at)
 
 
+def validate_locked_amount(value):
+    if not isinstance(value, Decimal) or not value.is_finite() or not 0 <= value < Decimal("1e33"):
+        raise ValueError("Amount must be a finite, nonnegative Decimal with at most 33 integer digits")
+    with localcontext() as context:
+        context.prec = 36
+        try:
+            exact = value == value.quantize(Decimal("0.001"))
+        except DecimalException:
+            exact = False
+        if not exact:
+            raise ValueError("Amount must be exactly representable with three decimal places")
+    return value
+
+
 def quote_values(*, unit_price, quantity, original_currency, target_currency, rate, now, reservation_deadline):
     expires_at = min(now + QUOTE_TTL, rate.expires_at or reservation_deadline, reservation_deadline)
     if expires_at <= now or now < rate.observed_at:

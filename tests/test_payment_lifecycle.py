@@ -440,10 +440,10 @@ def test_migration_round_trip_keeps_legacy_rows_and_reservation_history_guard(or
     lifecycle_migration = [("payments", "0005_payment_attempt_lifecycle")]
     latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     try:
-        MigrationExecutor(connection).migrate(previous)
+        state = MigrationExecutor(connection).migrate(previous)
         old_guard = _guard_definitions()
         legacy_id = _raw(order, 4)
-        row = PaymentAttempt.objects.filter(pk=legacy_id)
+        row = state.apps.get_model("payments", "PaymentAttempt").objects.filter(pk=legacy_id)
         before = row.values().get()
 
         MigrationExecutor(connection).migrate(lifecycle_migration)

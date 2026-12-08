@@ -11,6 +11,7 @@ from django.utils import timezone
 from inventory.coordination import inventory_transaction
 from inventory.models import Reservation
 from payments.models import nonfailed_payment_attempts
+from purchases.quotes import validate_locked_amount
 from purchases.models import PurchaseRequest
 from purchases.services import PurchaseError, _verify_live_hold
 
@@ -70,11 +71,16 @@ def create_order(request_id, *, user_id, idempotency_key=None):
             _check_deadlines(reservation, purchase, created_at)
             expires_at = min(created_at + _payment_ttl(), reservation.expires_at)
 
+            try:
+                amount = validate_locked_amount(purchase.final_amount)
+            except ValueError:
+                raise OrderError("ORDER_AMOUNT_INVALID") from None
+
             if active is not None:
                 _supersede(active)
 
             order = Order.objects.create(
-                purchase_request=purchase, reservation=reservation, amount=purchase.final_amount,
+                purchase_request=purchase, reservation=reservation, amount=amount,
                 currency=purchase.target_currency, created_at=created_at, expires_at=expires_at,
                 idempotency_key=idempotency_key,
             )

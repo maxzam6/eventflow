@@ -6,7 +6,7 @@ from uuid import UUID
 from django.conf import settings
 from django.contrib.postgres.functions import RandomUUID
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.db.models.functions import Now
 from kombu import Exchange, Queue
 from kombu.exceptions import OperationalError
@@ -14,7 +14,8 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from eventflow.celery import app
-from payments.models import PaymentDispatchOutbox, PaymentDispatchOutboxStatus as Status
+from payments.models import PaymentAttemptStatus, PaymentDispatchOutbox, PaymentDispatchOutboxStatus as Status
+from payments.provider_emulator import PROVIDER
 
 
 PAYMENT_EXECUTION_TASK = "payments.execute_payment_attempt"
@@ -35,17 +36,35 @@ def _claim_batch(*, limit, lease_seconds, using):
 
     with transaction.atomic(using=using, durable=True):
         rows = PaymentDispatchOutbox.objects.using(using)
-        locked_ids = rows.select_for_update(skip_locked=True).values_list("pk", flat=True)
+        locked_ids = rows.select_for_update(skip_locked=True, of=("self",)).values_list("pk", flat=True)
         expired_ids = list(
             locked_ids.filter(status=Status.PUBLISHING, publish_lease_until__lte=Now())
             .order_by("publish_lease_until", "created_at", "id")[:limit]
         )
         remaining = limit - len(expired_ids)
-        pending_ids = list(
-            locked_ids.filter(status=Status.PENDING, next_attempt_at__lte=Now())
+        due = Q(status=Status.PENDING)
+        if settings.PAYMENT_EMULATOR_ENABLED:
+            recovery = (
+                Q(status=Status.PUBLISHED, payment_attempt__provider=PROVIDER)
+                & (
+                    Q(payment_attempt__status=PaymentAttemptStatus.DISPATCHING)
+                    | (
+                        Q(payment_attempt__status=PaymentAttemptStatus.UNKNOWN,
+                          payment_attempt__provider_dispatch_started_at__isnull=False)
+                        & (Q(payment_attempt__next_reconcile_at__isnull=True)
+                           | Q(payment_attempt__next_reconcile_at__lte=Now()))
+                    )
+                )
+                & (Q(payment_attempt__dispatch_lease_until__isnull=True)
+                   | Q(payment_attempt__dispatch_lease_until__lte=Now()))
+                & (Q(payment_attempt__reconciliation_lease_until__isnull=True)
+                   | Q(payment_attempt__reconciliation_lease_until__lte=Now()))
+            )
+            due |= recovery
+        ids = expired_ids + list(
+            locked_ids.filter(due, next_attempt_at__lte=Now())
             .order_by("next_attempt_at", "created_at", "id")[:remaining]
         )
-        ids = expired_ids + pending_ids
         if not ids:
             return []
 
@@ -86,14 +105,17 @@ def _publish(payment_attempt_id):
 
 def _owned_row(claim, using):
     return PaymentDispatchOutbox.objects.using(using).filter(
-        pk=claim.outbox_id, status=Status.PUBLISHING, publish_lease_token=claim.token,
+        pk=claim.outbox_id, status=Status.PUBLISHING, publish_lease_token=claim.token, publish_lease_until__gt=Now(),
     )
 
 
 def _mark_published(claim, using):
+    redelivery = {}
+    if settings.PAYMENT_EMULATOR_ENABLED:
+        redelivery["next_attempt_at"] = Now() + timedelta(seconds=settings.PAYMENT_EXECUTION_REDELIVERY_SECONDS)
     return _owned_row(claim, using).update(
         status=Status.PUBLISHED, published_at=Now(), last_error="",
-        publish_lease_token=None, publish_lease_until=None, updated_at=Now(),
+        publish_lease_token=None, publish_lease_until=None, updated_at=Now(), **redelivery,
     )
 
 
@@ -135,11 +157,13 @@ def dispatch_payment_outbox(*, using="default"):
     if not 0 < settings.PAYMENT_OUTBOX_RETRY_BASE_SECONDS <= settings.PAYMENT_OUTBOX_RETRY_MAX_SECONDS:
         raise ValueError("Outbox retry delays must be positive with the cap at least the base delay")
 
+    if settings.PAYMENT_EMULATOR_ENABLED and settings.PAYMENT_EXECUTION_REDELIVERY_SECONDS <= 0:
+        raise ValueError("Payment redelivery grace must be positive")
     claims = _claim_batch(limit=limit, lease_seconds=lease, using=using)
     result["claimed"] = len(claims)
     for claim in claims:
         # A later item in the batch may have expired while we were publishing earlier items.
-        if not _owned_row(claim, using).filter(publish_lease_until__gt=Now()).exists():
+        if not _owned_row(claim, using).exists():
             result["stale"] += 1
             continue
         try:

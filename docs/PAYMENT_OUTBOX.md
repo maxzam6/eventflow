@@ -5,8 +5,8 @@ copies the order's locked terms and writes both records in one PostgreSQL
 transaction. Payment eligibility and Provider execution belong to the payment
 service and worker stages.
 
-The dispatcher scans expired `PUBLISHING` leases first, then due `PENDING`
-rows up to the batch limit. Each scan uses the corresponding partial index
+The dispatcher scans expired `PUBLISHING` leases first, then due `PENDING` and eligible Emulator
+`PUBLISHED` rows by due time up to the batch limit. Each scan uses the corresponding partial index
 predicate and orders by due time, creation time and ID. PostgreSQL time controls
 eligibility, leases, retries and publication timestamps. The row locks use
 `FOR UPDATE SKIP LOCKED` and are released before contacting Redis. Success
@@ -17,7 +17,7 @@ The local Compose broker uses Redis database 0 with AOF enabled.
 Broker acceptance means the Redis publication call returned successfully. The
 call says nothing about worker execution or durability across Redis failures.
 The dispatcher sends only `payment_attempt_id`, as a UUID string, to
-`payments.execute_payment_attempt`. The task is reserved for Stage 2C. If the
+`payments.execute_payment_attempt`. Stage 2C.1-R2 registers and exercises it in the local Emulator. If the
 broker accepted a message and the process died before the PostgreSQL update,
 another dispatcher will publish again after lease expiry. A caught timeout can
 also have accepted the message and is scheduled for retry. The Stage 2C worker
@@ -25,19 +25,9 @@ must execute idempotently using the PaymentAttempt UUID.
 
 ### Activation
 
-Leave `PAYMENT_OUTBOX_DISPATCH_ENABLED` unset during Stage 2B. With the flag
-off, Beat omits the scan and a scan invoked directly or left in the queue does
-no work. The producer declares a dedicated `payment_execution` queue without
-subscribing the existing default workers to it.
+The Emulator and Outbox activation flags default to off. For an isolated lab, apply migrations under the separate database DDL owner. A database administrator runs `python manage.py configure_payment_worker <runtime> <function_owner>` for an existing limited LOGIN and a dedicated NOLOGIN role. The command checks role flags, membership and ownership, grants specific table reads and column writes, and grants execution of the controlled functions. The function owner has only the privileges those functions need. The runtime cannot write the dispatch gate, account binding, first-send terms, Attempt result fields or capture observation ledger directly. Run any gate administration as the designated separate database operator.
 
-After deploying Stage 2C, start a worker that registers
-`payments.execute_payment_attempt` and consumes `payment_execution` explicitly
-(`celery -A eventflow worker -Q payment_execution`). Verify its registration
-and subscription before setting `PAYMENT_OUTBOX_DISPATCH_ENABLED=1` on both
-Beat and the default worker that runs the scan. Restart those processes to load
-the flag. Beat scans every 15 seconds and expires queued scan messages after 15
-seconds. To stop new scans, disable the flag on the same processes and restart
-them. Leave the execution worker available to drain already accepted messages.
+Configure the dedicated Worker with the Runtime Role credentials as `POSTGRES_USER` and `POSTGRES_PASSWORD`, and the same role name in `PAYMENT_WORKER_DB_ROLE`. The task connection records and checks `session_user` and `current_user`. In the isolated environment, configure `PAYMENT_EMULATOR_ENABLED=1`, the loopback Emulator port and account, and `PAYMENT_OUTBOX_DISPATCH_ENABLED=1` for the Worker and Beat. Use `celery -A eventflow worker -Q payment_execution`. Beat publishes the scan to that queue every 15 seconds. Closing the PostgreSQL gate stops new authorizations while querying previously authorized attempts remains available.
 
 | Environment variable | Default | Purpose |
 | --- | ---: | --- |
@@ -45,7 +35,10 @@ them. Leave the execution worker available to drain already accepted messages.
 | `PAYMENT_OUTBOX_LEASE_SECONDS` | 120 | Time before a publication claim can be reclaimed |
 | `PAYMENT_OUTBOX_SOCKET_TIMEOUT_SECONDS` | 3 | Redis connect and socket I/O timeouts for publication |
 | `PAYMENT_OUTBOX_RETRY_BASE_SECONDS` | 5 | Initial exponential retry delay before jitter |
-| `PAYMENT_OUTBOX_RETRY_MAX_SECONDS` | 300 | Maximum retry delay |
+| `PAYMENT_OUTBOX_RETRY_MAX_SECONDS` | 300 | Maximum publish retry delay |
+| `PAYMENT_EXECUTION_REDELIVERY_SECONDS` | 15 | Grace after Broker acceptance |
+| `PAYMENT_QUERY_RETRY_BASE_SECONDS` | 5 | Initial query backoff before jitter |
+| `PAYMENT_QUERY_RETRY_MAX_SECONDS` | 300 | Maximum query delay |
 
 The dispatcher disables Kombu publish retries and bounds individual Redis
 socket operations. Several socket operations or a stalled process can still
@@ -55,8 +48,13 @@ the row to `PENDING` with a uniformly randomized delay between half and all of
 the capped exponential delay. It preserves any earlier `published_at` and stores
 only `BROKER_UNAVAILABLE`, `PUBLISH_TIMEOUT` or `PUBLISH_ERROR` as its error
 summary. A crash or database update failure leaves a recoverable expired lease.
-Rows already marked `PUBLISHED` are outside this scan. Recovery of messages
-subsequently lost by the broker belongs to a later stage.
+For the Emulator, a `PUBLISHED` row is eligible again once the publication grace and any query due time have passed and neither the execution nor reconciliation lease is active. A scanner claims the same row with a new publish token. Redis and Worker restarts can produce duplicate signals, which do not create payment attempts or Outbox rows. When a process exits after claim, the next eligible delivery uses a new token. Broker retry counters and in-memory timers are unnecessary for database rediscovery.
+
+A request timeout persists UNKNOWN and sets `next_reconcile_at` using the database clock and capped exponential backoff with jitter. Once an attempt has a first-send marker, subsequent execution only queries the recorded merchant account and original attempt UUID. Temporary query failures and ordinary NOT_FOUND never mark FAILED. A verified capture appends an immutable `PaymentCaptureObservation` for the original attempt and account. An eligible Worker with the current token can mark the attempt PENDING for M2. Repeating the query is idempotent. No Order or Reservation is changed by this handoff. The current query holder can reuse a matching verified observation already committed by a late worker, so a new Provider response is not required for that handoff.
+
+PostgreSQL issues lease tokens through a controlled entry point. Rerun `configure_payment_worker` after migration 0008 to remove obsolete Runtime lease-column grants and install the new function grants. A configured worker refuses to run with direct PaymentAttempt write privileges. The original attempt can be closed as LOCAL_NOT_SENT_DEADLINE after its order or reservation deadline, provided the holder has a valid execution lease and no committed send marker or provider payment ID exists. A previously authorized attempt stays in the query path. Where inventory expiry has already placed the order in RECONCILING, closure can finish the order as EXPIRED once its entire reservation has no non-failed attempts. This path leaves Reservation and Redis state intact.
+
+Full payment success, inventory consumption and refunds remain outside R2.
 
 ### Payment and order lifecycle
 

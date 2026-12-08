@@ -85,6 +85,11 @@ def _create_revision(reservation_id, source, user_id, idempotency_key, target_cu
             target_currency=target_currency, rate=rate, now=now, reservation_deadline=reservation.expires_at,
         )
 
+        try:
+            quotes.validate_locked_amount(quote["final_amount"])
+        except ValueError:
+            raise quotes.QuoteUnavailable from None
+
         if current is not None:
             versions.filter(pk=current.pk).update(status=PurchaseRequest.Status.SUPERSEDED)
         version = versions.create(

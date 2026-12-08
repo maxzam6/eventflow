@@ -126,6 +126,16 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
+PAYMENT_EMULATOR_ENABLED = os.environ.get("PAYMENT_EMULATOR_ENABLED") == "1"
+PAYMENT_WORKER_DB_ROLE = os.environ.get("PAYMENT_WORKER_DB_ROLE", "")
+PAYMENT_EMULATOR_PORT = int(os.environ.get("PAYMENT_EMULATOR_PORT", "56787"))
+PAYMENT_EMULATOR_ACCOUNT = os.environ.get("PAYMENT_EMULATOR_ACCOUNT", "")
+PAYMENT_EMULATOR_TIMEOUT_SECONDS = float(os.environ.get("PAYMENT_EMULATOR_TIMEOUT_SECONDS", "2"))
+PAYMENT_EXECUTION_LEASE_SECONDS = int(os.environ.get("PAYMENT_EXECUTION_LEASE_SECONDS", "30"))
+PAYMENT_EXECUTION_REDELIVERY_SECONDS = int(os.environ.get("PAYMENT_EXECUTION_REDELIVERY_SECONDS", "15"))
+PAYMENT_QUERY_RETRY_BASE_SECONDS = int(os.environ.get("PAYMENT_QUERY_RETRY_BASE_SECONDS", "5"))
+PAYMENT_QUERY_RETRY_MAX_SECONDS = int(os.environ.get("PAYMENT_QUERY_RETRY_MAX_SECONDS", "300"))
+
 PAYMENT_OUTBOX_DISPATCH_ENABLED = os.environ.get("PAYMENT_OUTBOX_DISPATCH_ENABLED") == "1"
 PAYMENT_OUTBOX_BATCH_SIZE = int(os.environ.get("PAYMENT_OUTBOX_BATCH_SIZE", "10"))
 PAYMENT_OUTBOX_LEASE_SECONDS = int(os.environ.get("PAYMENT_OUTBOX_LEASE_SECONDS", "120"))
@@ -136,7 +146,9 @@ if PAYMENT_OUTBOX_DISPATCH_ENABLED:
     CELERY_BEAT_SCHEDULE["scan-payment-outbox"] = {
         "task": "payments.tasks.scan_payment_outbox",
         "schedule": 15.0,
-        "options": {"expires": 15},
+        "options": (
+            {"expires": 15, "queue": "payment_execution"} if PAYMENT_EMULATOR_ENABLED else {"expires": 15}
+        ),
     }
 
 WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")

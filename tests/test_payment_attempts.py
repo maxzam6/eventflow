@@ -264,6 +264,7 @@ def test_payment_status_transition_matrix_via_queryset_update(order, current, ta
         **_terminal_times(target, now),
         "dispatch_attempts": 2,
         "dispatch_lease_until": now,
+        "dispatch_lease_token": uuid4(),
         "reconciliation_attempts": 3,
         "last_reconciled_at": now,
     }
@@ -483,7 +484,7 @@ def test_integrity_guards_migration_reverses_and_reapplies_on_existing_attempt(o
         legacy = _guard_definitions()
         assert legacy[1:] == (False, False, False)
         assert legacy[0] != hardened[0]
-        assert legacy_row.values().get() == before
+        assert legacy_row.values().get() == {key: before[key] for key in legacy_row.values().get()}
 
         # Exercise the restored permissions while retaining the real audit row for reapplication.
         with transaction.atomic():
@@ -509,7 +510,9 @@ def test_initial_status_migration_round_trip_preserves_historical_attempts(order
     legacy_target = [("payments", "0002_payment_attempt_integrity_guards")]
     latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     try:
-        MigrationExecutor(connection).migrate(legacy_target)
+        state = MigrationExecutor(connection).migrate(legacy_target)
+        legacy_attempts = state.apps.get_model("payments", "PaymentAttempt").objects.order_by("id")
+        columns = [field.attname for field in legacy_attempts.model._meta.concrete_fields]
         legacy = _guard_definitions()
         assert legacy[1:] == (True, True, True)
         assert "payment_attempt_initial_status" not in legacy[0]
@@ -518,23 +521,23 @@ def test_initial_status_migration_round_trip_preserves_historical_attempts(order
         with pytest.raises(IntegrityError) as error, transaction.atomic():
             _insert_attempt_sql(candidate, "INVALID")
         _assert_constraint(error, "payment_attempt_status_valid")
-        before = list(PaymentAttempt.objects.order_by("id").values())
+        before = list(legacy_attempts.values(*columns))
 
         MigrationExecutor(connection).migrate(latest)
         hardened = _guard_definitions()
         assert hardened[1:] == legacy[1:]
         assert "payment_attempt_initial_status" in hardened[0]
-        assert list(PaymentAttempt.objects.order_by("id").values()) == before
+        assert list(PaymentAttempt.objects.order_by("id").values(*columns)) == before
         with pytest.raises(IntegrityError) as error, transaction.atomic():
             _insert_attempt_sql(candidate, "FAILED")
         _assert_constraint(error, "payment_attempt_initial_status")
 
         MigrationExecutor(connection).migrate(legacy_target)
         assert _guard_definitions() == legacy
-        assert list(PaymentAttempt.objects.order_by("id").values()) == before
+        assert list(legacy_attempts.values(*columns)) == before
         with transaction.atomic():
             attempt_id = _insert_attempt_sql(candidate, "FAILED")
-            assert PaymentAttempt.objects.get(pk=attempt_id).status == "FAILED"
+            assert legacy_attempts.get(pk=attempt_id).status == "FAILED"
             transaction.set_rollback(True)
 
         MigrationExecutor(connection).migrate(latest)
@@ -542,6 +545,6 @@ def test_initial_status_migration_round_trip_preserves_historical_attempts(order
         with pytest.raises(IntegrityError) as error, transaction.atomic():
             _insert_attempt_sql(candidate, "FAILED")
         _assert_constraint(error, "payment_attempt_initial_status")
-        assert list(PaymentAttempt.objects.order_by("id").values()) == before
+        assert list(PaymentAttempt.objects.order_by("id").values(*columns)) == before
     finally:
         MigrationExecutor(connection).migrate(latest)

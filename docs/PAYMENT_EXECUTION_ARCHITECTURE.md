@@ -2,12 +2,14 @@
 
 **Stage 2C.0-R1.2 — Awaiting Independent Review**。待 Max 与独立架构审查。基线为 `feat/authenticated-admission-v2` 的 `de9d008a84b917173fa1b2e07aa192b71e22896a`。新模型、任务和 Lua 操作均为后续实施项。
 
+**Stage 2C.1-R2 本机实现状态，待独立审查。** 下文保留 R1.2 已签核的截止裁决、库存隔离、确认与补偿规则。R2 已落地的例外是第 7.1 节的 Emulator 专用最小恢复和权限隔离。第 4 节的正式收款确认、库存消费及退款仍为后续阶段。
+
 ## 1. 沿用现有系统边界
 
 | 组件 | 现状与执行阶段的缺口 |
 | --- | --- |
 | PaymentAttempt | UUID、锁定金额币种、Order/Reservation 复合外键及状态机已有数据库保护。服务在库存共享锁下检查两条截止线，并原子创建尝试和 Outbox。执行及对账租约已有截止字段，缺少所有权令牌、不可变的渠道账户绑定及可能已发送的持久标记。 |
-| Outbox | `SKIP LOCKED`、发布租约和 Token 继续负责 Broker 投递。`PUBLISHED` 记录 Broker 接受消息。Dispatcher 当前仅扫描到期 PENDING 和过期 PUBLISHING。Broker 丢失已发布消息时须由 PG 扫描拾回。 |
+| Outbox | `SKIP LOCKED`、发布租约和 Token 继续负责 Broker 投递。`PUBLISHED` 记录 Broker 接受消息。R2 另在同一扫描中拾回符合资格的 Emulator PUBLISHED 任务，PostgreSQL 保存恢复时间和租约。 |
 | Order | 同一 Reservation 的非 FAILED 尝试阻止取消和替换。实际预留过期后，仍有未解决或成功支付的待付款订单进入 RECONCILING。活动订单唯一约束覆盖 PENDING_PAYMENT、RECONCILING、PAID 及 `paid_at IS NOT NULL`。 |
 | Redis 库存 | Lua 已支持预留、释放、过期及检查。`CONSUMED` 是已有终态，重建已将它计入扣减量。现有回执审计识别 RELEASE / EXPIRE，后续须加入带操作 ID 的消费证据，沿用 Advisory Lock、双维护门、临时回放和快照验证。 |
 
@@ -311,12 +313,13 @@ sequenceDiagram
 
 ### 7.1 执行队列和恢复扫描
 
-- 由现有 Celery app 在 `payments/tasks.py` 注册显式任务名 `payments.execute_payment_attempt`，载荷只含 PaymentAttempt UUID。专用 Worker 显式订阅 `payment_execution`。先验收任务注册、路由和消费恢复，再启用 Outbox 调度。首次发送闸门与查询、库存确认分开。关闭后停止发放权限，已发放权限按停机排空规则处理。
-- 以持久状态决定完成和重投。执行任务通过验收后可用 `acks_late`。是否启用 `reject_on_worker_lost` 依靠故障测试及重投风暴控制确定。Redis visibility timeout 需与有界任务耗时及共享 Broker 配置匹配。Broker 可重复或丢失消息，对账时间保存在 PostgreSQL。 [Celery 任务确认与 Worker 丢失](https://docs.celeryq.dev/en/v5.6.3/userguide/tasks.html) · [Celery Redis 可见性超时](https://docs.celeryq.dev/en/v5.6.3/getting-started/backends-and-brokers/redis.html)
-- Beat 有界扫描过期的执行租约和到期的 PENDING/UNKNOWN 对账。已写发送标记且无结果的过期执行租约转 UNKNOWN。到期查询可重复发同一个 UUID，由接收方领令牌。采用退避、抖动和有限批次，关注最长滞留、领取/回写失败和 SLA。Beat 发布失败后，候选仍在 PostgreSQL 可见。
-- 发现长期 PUBLISHED 且没有执行进展的初始消息时，可持业务锁检查 PaymentAttempt 仍允许首次执行、无活跃租约且无发送标记，再对同一 Outbox 行条件重置为 PENDING。保留旧 `published_at` 供诊断。旧消息若迟到仍由 Worker 资格与令牌检查处理。缺原始 Outbox 或发送历史不明的旧记录单列人工检查。
-- 未处理的收款观测独立进入扫描，即使提交证据的 Worker 租约已失效或 Broker 消息已丢失。领取有效业务所有权后才可关联及推进。
-- 到期的 PREPARED/DISPATCHING 成功意图独立进入扫描，避免 PaymentAttempt 已经 SUCCEEDED 后库存工作被跳过。优先完成原消费授权。矛盾证据告警并暂停该意图，不盲目清空租约、释放库存或新建授权。
+- **运行身份。** DDL 使用 Migration Role。专用 Django/Celery Worker 用独立 Runtime LOGIN，运行时核对 `session_user` 和 `current_user`、角色标志、成员关系和保护表所有权。数据库管理员使用 `configure_payment_worker <runtime> <function_owner>` 授予 Worker 必需的列级更新和受控函数 EXECUTE。Runtime 无表所有权、公共 schema CREATE、迁移身份成员资格、首发字段、账户绑定或 Attempt 业务结果写权限，也无收款观测表写权限。函数所有者为专用 NOLOGIN，受限授权及观测入口使用固定搜索路径和限定表引用，撤销 PUBLIC EXECUTE。普通 Worker 无法直接开闸。
+- **重新投递。** 已有扫描任务继续使用 `FOR UPDATE OF outbox SKIP LOCKED` 领取过期 PUBLISHING，然后按到期时间选择 PENDING 和可恢复的 Emulator PUBLISHED。发布成功把 `next_attempt_at` 推至投递宽限之后。已持久化 UNKNOWN 的任务还须到达 `next_reconcile_at`。当执行或对账租约失效且继续符合资格，扫描器重发同一 Outbox 行和原尝试 UUID。PUBLISHED 仅表示 Broker 曾接受消息。投递失败、发布方退出和 Broker 丢失均不会移除 PostgreSQL 待办。
+- **执行与查证。** 无发放标记的可执行任务领取执行租约，仍需经过闸门、锁定条款和预留资格检查。已有标记的过期执行或到期 UNKNOWN 领取互斥的对账租约，使用原账户和 UUID 调用 query。使用数据库时间、新 Token、短事务和所有权 CAS。超时、不可用、普通 NOT_FOUND 维持 UNKNOWN，按对账次数持久化指数退避和抖动；Emulator 的普通查询无终局未扣款证明，故不据此转 FAILED。
+- **成功交接。** 经 Emulator 验证的单笔观测按原账户及收款 ID 去重，受控入口保存 Attempt UUID、锁定金额币种、收款 ID 与验证时间。迟到 Worker 可追加匹配的不可变观测，只有有效 Token 可推进 Attempt 为 PENDING。这个 PENDING 表示模拟收款证据待 M2 处理，退出本阶段执行重投。正式规范收款证据、成功意图、PAID、库存消费与补偿仍按第 4 节后续实施。
+- Beat 按现有 15 秒周期发出扫描信号，Emulator 扫描与执行任务由专用 `payment_execution` Worker 处理。Worker 重启以 PostgreSQL 待办恢复。缺原始 Outbox 或发送历史不明的历史记录仍需人工核查。 [Celery 任务确认与 Worker 丢失](https://docs.celeryq.dev/en/v5.6.3/userguide/tasks.html) · [Celery Redis 可见性超时](https://docs.celeryq.dev/en/v5.6.3/getting-started/backends-and-brokers/redis.html)
+
+**R2 复审补项。** PostgreSQL 受控函数负责生成及接管执行和对账 Token。Worker 无 PaymentAttempt 直接写权限，启动核验会拒绝仍持有旧列授权的角色，升级时须重跑权限配置。未获首发授权的尝试只在持锁核实任一截止线已到、有效 Token 仍归当前 Worker、首发标记及渠道单号均为空时才以 LOCAL_NOT_SENT_DEADLINE 终结。Inventory 过期流程仍拥有库存状态。若 Reservation 已 EXPIRED 且其全部支付尝试已失败，可关闭原 RECONCILING 订单。有首发标记的尝试继续查询。对账持有人先核对已落库的迟到观测，匹配原尝试、原账户和锁定条款时直接接续本地交接，剩余场景才查询 Emulator。
 
 ### 7.2 首次发送关闭与在途排空
 
@@ -374,6 +377,8 @@ sequenceDiagram
 | **2C.2 收款证据、消费与库存恢复** | 第 9.1 节时钟参数人工门禁通过后实施 M2，含收款证据、成功意图、授权、Reservation 级隔离 guard、Lua、核验账本和恢复。 | 注入失效租约迟到成功、证据提交后崩溃、另一笔 SUCCEEDED 占位、同账户单号冲突、同一收款跨订单并发归属冲突，以及 V1 拒绝部分或多笔 capture 聚合。旧 Worker 仅追加一次有效观测，无法修改状态、租约或账本。当前持有人拾回观测，无合法归属时保留冲突证据并阻断新尝试。以 ORM、QuerySet.update、原生 SQL 验证全部初始状态和矩阵组合、授权 UUID 及字段不可变、复合外键、两连接竞争授权、同事务授予授权并确认 APPLIED 被拒，业务终态拆分提交、缺失或错配核验记录及后续逆改被拒。验证所有释放、过期、批量扫描路径在 Redis I/O 前检查 PG DISPATCHING；所有 Lua 写分支检查 Redis guard；同 Reservation 被隔离而无关 Reservation 仍可操作。分别在 guard 写入后、CONSUMED 写入后、回执写入后和 ZREM 前用 SIGKILL 终止 Worker，验证 PG/Redis guard 保留、普通操作拒绝、无 APPLIED/PAID 且 stock 不变。覆盖 PG guard 已提交但 Redis guard 尚未写入、Redis guard 丢失、PG APPLIED 提交响应丢失、guard 清理失败及扫描器补清理。验证普通角色无法直接 INSERT、UPDATE 或 DELETE 核验记录，PUBLIC 无执行权限，在线和恢复角色不能调用对方入口。覆盖伪造来源、请求提供核验时间、搜索路径与临时对象旁路、无效规范版本或摘要，验证均不能写入假记录。 |
 | **2C.3 调度、对账与人工补偿** | PUBLISHED 丢失拾回、收款观测扫描、旧租约接管、定时查询、发送排空及补偿队列。 | 注入 Broker 丢消息、查询不可用和普通未找到，保持 UNKNOWN 可恢复。验证关闸后已发放的请求仍可能被受理，权限关闭、受理排空和资金结清分别计量。重放迟到成功观测不新建补偿，原订单、替代订单和原释放回执保持原账。有授权的异常不会进入退款待办，库存扣减持续保留。 |
 | **2C.4 集成演练与启用验收** | 隔离环境的 Beat、专用 Worker、Dispatcher、真实 PG/Redis 与 Provider Emulator，真实扣款开关继续关闭。 | 端到端通过 A–H，独立追溯账本、收款、库存回执及补偿。验证迁移正反向、旧数据、历史冲突审计、两道维护门、故障注入及全量业务回归。第 9.2 节的渠道能力与所有前置验收通过后，提交人工启用申请。 |
+
+Stage 2C.1-R2 提前验收了真实最小权限 Worker、进程退出与已发布消息丢失后的原 UUID 拾回、重复扫描、租约接管、UNKNOWN 持久化查询和 Emulator 观测。2C.2 的正式确认与库存消费仍受原门禁。2C.3 保留正式渠道对账、跨阶段观测处理、运营排空和补偿；表中最小重投与 Emulator 对账已由 R2 覆盖。
 
 ### 截止线与恢复专项验收
 

@@ -21,6 +21,32 @@ UNRESOLVED_STATUSES = (
 RECONCILABLE_STATUSES = (PaymentAttemptStatus.PENDING, PaymentAttemptStatus.UNKNOWN)
 
 
+class PaymentProviderAccount(models.Model):
+    provider = models.CharField(max_length=32)
+    environment = models.CharField(max_length=32)
+    merchant_account_key = models.CharField(max_length=128)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "environment", "merchant_account_key"], name="payment_account_identity",
+            ),
+            models.UniqueConstraint(fields=["id", "provider"], name="payment_account_id_provider"),
+            models.CheckConstraint(
+                condition=~Q(provider="") & ~Q(environment="") & ~Q(merchant_account_key=""),
+                name="payment_account_nonempty",
+            ),
+        ]
+
+
+class PaymentDispatchGate(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    enabled = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=Q(pk=1), name="payment_dispatch_gate_singleton")]
+
+
 class PaymentAttempt(models.Model):
     # The same UUID is used as the idempotency key at the provider.
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
@@ -28,7 +54,15 @@ class PaymentAttempt(models.Model):
     reservation = models.ForeignKey("inventory.Reservation", on_delete=models.PROTECT, related_name="payment_attempts")
     attempt_number = models.PositiveIntegerField()
     provider = models.CharField(max_length=32)
+    provider_account_ref = models.ForeignKey(
+        PaymentProviderAccount, null=True, blank=True, on_delete=models.PROTECT,
+    )
     provider_payment_id = models.CharField(max_length=128, null=True, blank=True)
+    provider_dispatch_started_at = models.DateTimeField(null=True, blank=True)
+    provider_acceptance_deadline = models.DateTimeField(null=True, blank=True)
+    provider_dispatch_amount = models.CharField(max_length=36, null=True, blank=True)
+    provider_dispatch_currency = models.CharField(max_length=3, null=True, blank=True)
+    provider_conversion_version = models.CharField(max_length=16, null=True, blank=True)
     status = models.CharField(max_length=11, choices=PaymentAttemptStatus, default=PaymentAttemptStatus.DISPATCHING)
     amount = models.DecimalField(max_digits=36, decimal_places=3)
     currency = models.CharField(max_length=3)
@@ -38,10 +72,12 @@ class PaymentAttempt(models.Model):
     failed_at = models.DateTimeField(null=True, blank=True)
     dispatch_attempts = models.PositiveIntegerField(default=0)
     dispatch_lease_until = models.DateTimeField(null=True, blank=True)
+    dispatch_lease_token = models.UUIDField(null=True, blank=True)
     next_reconcile_at = models.DateTimeField(null=True, blank=True)
     last_reconciled_at = models.DateTimeField(null=True, blank=True)
     reconciliation_attempts = models.PositiveIntegerField(default=0)
     reconciliation_lease_until = models.DateTimeField(null=True, blank=True)
+    reconciliation_lease_token = models.UUIDField(null=True, blank=True)
     last_provider_status = models.CharField(max_length=64, blank=True, default="")
     failure_code = models.CharField(max_length=64, blank=True, default="")
 
@@ -57,12 +93,64 @@ class PaymentAttempt(models.Model):
                 name="payment_attempt_one_success",
             ),
             models.UniqueConstraint(
-                fields=["provider", "provider_payment_id"], condition=Q(provider_payment_id__isnull=False),
+                fields=["provider", "provider_payment_id"],
+                condition=Q(provider_payment_id__isnull=False, provider_account_ref__isnull=True),
                 name="payment_attempt_provider_id_key",
+            ),
+            models.UniqueConstraint(
+                fields=["provider_account_ref", "provider_payment_id"],
+                condition=Q(provider_payment_id__isnull=False, provider_account_ref__isnull=False),
+                name="payment_attempt_account_payment_id",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        provider_dispatch_started_at__isnull=True, provider_acceptance_deadline__isnull=True,
+                        provider_dispatch_amount__isnull=True, provider_dispatch_currency__isnull=True,
+                        provider_conversion_version__isnull=True,
+                    )
+                    | Q(
+                        provider_dispatch_started_at__isnull=False, provider_acceptance_deadline__isnull=False,
+                        provider_dispatch_amount__isnull=False, provider_dispatch_currency__isnull=False,
+                        provider_conversion_version__isnull=False, provider_account_ref__isnull=False,
+                        provider_dispatch_currency=models.F("currency"),
+                        provider_acceptance_deadline__gt=models.F("provider_dispatch_started_at"),
+                        provider_dispatch_amount__regex=r"^(0|[1-9][0-9]*)$",
+                    )
+                ),
+                name="payment_attempt_dispatch_terms",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(dispatch_lease_until__isnull=True, dispatch_lease_token__isnull=True)
+                    | Q(dispatch_lease_until__isnull=False, dispatch_lease_token__isnull=False)
+                ),
+                name="payment_attempt_dispatch_lease",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(reconciliation_lease_until__isnull=True, reconciliation_lease_token__isnull=True)
+                    | Q(reconciliation_lease_until__isnull=False, reconciliation_lease_token__isnull=False)
+                ),
+                name="payment_attempt_query_lease",
+            ),
+            models.CheckConstraint(
+                condition=Q(dispatch_lease_until__isnull=True) | Q(reconciliation_lease_until__isnull=True),
+                name="payment_attempt_one_lease",
             ),
             models.CheckConstraint(
                 condition=Q(provider_payment_id__isnull=True) | ~Q(provider_payment_id=""),
                 name="payment_attempt_provider_id_nonempty",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(provider="eventflow-emulator") | Q(provider_payment_id__isnull=True)
+                    | Q(
+                        provider_account_ref__isnull=False, provider_dispatch_started_at__isnull=False,
+                        provider_payment_id__regex=r"^emu_[0-9a-f]{32}$",
+                    )
+                ),
+                name="payment_emulator_id_valid",
             ),
             models.CheckConstraint(condition=Q(status__in=PaymentAttemptStatus.values), name="payment_attempt_status_valid"),
             models.CheckConstraint(condition=Q(amount__gte=0), name="payment_attempt_amount_nonnegative"),
@@ -97,6 +185,23 @@ class PaymentAttempt(models.Model):
                 fields=["reconciliation_lease_until"],
                 condition=Q(status__in=RECONCILABLE_STATUSES, reconciliation_lease_until__isnull=False),
                 name="payment_reconcile_lease_idx",
+            ),
+        ]
+
+
+class PaymentCaptureObservation(models.Model):
+    # Minimal Emulator evidence awaiting the future M2 handoff.
+    payment_attempt = models.OneToOneField(PaymentAttempt, on_delete=models.PROTECT)
+    provider_account = models.ForeignKey(PaymentProviderAccount, on_delete=models.PROTECT)
+    provider_collection_id = models.CharField(max_length=128)
+    amount = models.DecimalField(max_digits=36, decimal_places=3)
+    currency = models.CharField(max_length=3)
+    observed_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider_account", "provider_collection_id"], name="payment_observation_collection_key",
             ),
         ]
 
@@ -158,6 +263,11 @@ class PaymentDispatchOutbox(models.Model):
                 fields=["next_attempt_at", "created_at", "id"],
                 condition=Q(status=PaymentDispatchOutboxStatus.PENDING),
                 name="payment_outbox_pending_idx",
+            ),
+            models.Index(
+                fields=["next_attempt_at", "created_at", "id"],
+                condition=Q(status=PaymentDispatchOutboxStatus.PUBLISHED),
+                name="payment_outbox_redelivery_idx",
             ),
             models.Index(
                 fields=["publish_lease_until", "created_at", "id"],

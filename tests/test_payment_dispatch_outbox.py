@@ -199,6 +199,9 @@ def _outbox_partial_indexes():
 
 def test_outbox_has_three_status_specific_scan_indexes():
     assert _outbox_partial_indexes() == {
+        "payment_outbox_redelivery_idx": (
+            "((status)::text = 'PUBLISHED'::text)", ["next_attempt_at", "created_at", "id"], True, True, "btree",
+        ),
         "payment_outbox_pending_idx": (
             "((status)::text = 'PENDING'::text)", ["next_attempt_at", "created_at", "id"], True, True, "btree",
         ),
@@ -212,11 +215,13 @@ def test_outbox_has_three_status_specific_scan_indexes():
 
 
 def test_outbox_migration_reverses_and_reapplies_without_touching_payment_attempt(payment_attempt):
-    attempts = PaymentAttempt.objects.filter(pk=payment_attempt.pk)
-    before = attempts.values().get()
     previous = [("payments", "0003_require_dispatching_initial_status")]
     outbox_migration = [("payments", "0004_payment_dispatch_outbox")]
-    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    legacy_attempt = executor.loader.project_state(previous).apps.get_model("payments", "PaymentAttempt")
+    attempts = legacy_attempt.objects.filter(pk=payment_attempt.pk)
+    before = attempts.values().get()
     indexes = _outbox_partial_indexes()
     try:
         for _ in range(2):
@@ -227,7 +232,8 @@ def test_outbox_migration_reverses_and_reapplies_without_touching_payment_attemp
             assert attempts.values().get() == before
 
             MigrationExecutor(connection).migrate(outbox_migration)
-            assert _outbox_partial_indexes() == indexes
+            assert _outbox_partial_indexes() == {key: value for key, value in indexes.items()
+                                                 if key != 'payment_outbox_redelivery_idx'}
             assert not PaymentDispatchOutbox.objects.exists()
             outbox = PaymentDispatchOutbox.objects.create(payment_attempt=payment_attempt)
             assert PaymentDispatchOutbox.objects.get(pk=outbox.pk).payment_attempt_id == payment_attempt.pk

@@ -143,7 +143,7 @@ if ENABLED:
 assert 'expire-due-reservations' in schedule
 assert 'scan-inventory-initializations' in schedule
 assert 'payments.tasks.scan_payment_outbox' in app.tasks
-assert PAYMENT_EXECUTION_TASK not in app.tasks
+assert PAYMENT_EXECUTION_TASK in app.tasks
 assert PAYMENT_EXECUTION_QUEUE not in app.amqp.queues.consume_from
 """.replace("ENABLED", repr(enable))
     subprocess.run(
