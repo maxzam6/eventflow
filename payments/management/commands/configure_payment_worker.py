@@ -3,25 +3,12 @@ from django.db import connections, transaction
 from psycopg import sql
 
 
-FUNCTIONS = (
-    "public.payments_authorize_emulator_send(uuid, uuid, bigint, text, text, text)",
-    "public.payments_lock_emulator_hold(uuid)",
-    "public.payments_observe_emulator_capture(uuid, text)",
-    "public.payments_finish_emulator_execution(uuid, uuid, text, text, double precision)",
-    "public.payments_claim_emulator_execution(uuid, integer)",
-    "public.payments_close_unsent_emulator_attempt(uuid, uuid)",
+from payments.worker_permissions import (
+    ACCOUNT, ATTEMPT, CONTROL, EXPIRY, FUNCTIONS, GATE, HOLD, OBSERVATION, ORDER, OUTBOX,
+    OUTBOX_UPDATES, RELEASE, RUNTIME_READS, role_boundary_error, runtime_privilege_error,
 )
-ATTEMPT = "public.payments_paymentattempt"
-GATE = "public.payments_paymentdispatchgate"
-OBSERVATION = "public.payments_paymentcaptureobservation"
-OUTBOX = "public.payments_paymentdispatchoutbox"
-ACCOUNT = "public.payments_paymentprovideraccount"
-HOLD = "public.inventory_reservation"
-ORDER = "public.orders_order"
-CONTROL = "public.inventory_inventorycontrol"
-REQUEST = "public.inventory_inventoryrequest"
-RELEASE = "public.orders_orderreleaseintent"
-EXPIRY = "public.inventory_reservationexpiryintent"
+
+
 PROTECTED = (
     "provider_account_ref_id", "provider_dispatch_started_at", "provider_acceptance_deadline",
     "provider_dispatch_amount", "provider_dispatch_currency", "provider_conversion_version",
@@ -55,17 +42,13 @@ class Command(BaseCommand):
             self._check_roles(cursor, runtime, function_owner)
             for role in (runtime, function_owner):
                 _grant(cursor, "USAGE ON SCHEMA public", role)
-            _grant(cursor, f"SELECT ON {ATTEMPT}, {OUTBOX}, {ACCOUNT}, {CONTROL}, {HOLD}, {REQUEST}", runtime)
-            _grant(cursor, f"SELECT ON {OBSERVATION}", runtime)
+            _grant(cursor, f"SELECT ON {', '.join(RUNTIME_READS)}", runtime)
             # Remove the column grants used by the earlier Runtime worker.
             cursor.execute(sql.SQL(
                 f"REVOKE UPDATE ({', '.join(LEASE_COLUMNS)}, dispatch_attempts, reconciliation_attempts, updated_at) "
                 f"ON {ATTEMPT} FROM {{}}"
             ).format(sql.Identifier(runtime)))
-            _grant(cursor, (
-                "UPDATE (status, publish_attempts, next_attempt_at, publish_lease_until, "
-                f"publish_lease_token, published_at, last_error, updated_at) ON {OUTBOX}"
-            ), runtime)
+            _grant(cursor, f"UPDATE ({', '.join(OUTBOX_UPDATES)}) ON {OUTBOX}", runtime)
 
             _grant(cursor, f"SELECT ON {ATTEMPT}, {GATE}, {ACCOUNT}, {HOLD}, {ORDER}, {CONTROL}, {RELEASE}, {EXPIRY}", function_owner)
             _grant(cursor, (
@@ -81,7 +64,9 @@ class Command(BaseCommand):
             for signature in FUNCTIONS:
                 cursor.execute(sql.SQL("ALTER FUNCTION " + signature + " OWNER TO {}").format(sql.Identifier(function_owner)))
                 _grant(cursor, "EXECUTE ON FUNCTION " + signature, runtime)
-            self._check_runtime_privileges(cursor, runtime)
+            error = runtime_privilege_error(cursor, runtime)
+            if error:
+                raise CommandError(error)
 
         self.stdout.write(self.style.SUCCESS("Payment worker and controlled function permissions verified."))
 
@@ -94,24 +79,6 @@ class Command(BaseCommand):
         roles = {name: (login, privileged) for name, login, privileged in cursor.fetchall()}
         if roles != {runtime: (True, False), function_owner: (False, False)}:
             raise CommandError("Expected an unprivileged runtime LOGIN and an unprivileged NOLOGIN function owner")
-        cursor.execute(
-            "SELECT EXISTS (SELECT 1 FROM pg_auth_members WHERE member IN (%s::regrole, %s::regrole)), "
-            "EXISTS (SELECT 1 FROM pg_class WHERE oid = ANY (ARRAY[%s::regclass,%s::regclass,%s::regclass,%s::regclass]) "
-            "AND relowner IN (%s::regrole,%s::regrole)), "
-            "has_schema_privilege(%s, 'public', 'CREATE') OR has_schema_privilege(%s, 'public', 'CREATE')",
-            [runtime, function_owner, ATTEMPT, OUTBOX, OBSERVATION, GATE, runtime, function_owner, runtime, function_owner],
-        )
-        if any(cursor.fetchone()):
-            raise CommandError("Payment roles must have no membership, protected table ownership or public schema CREATE")
-
-    @staticmethod
-    def _check_runtime_privileges(cursor, runtime):
-        cursor.execute(
-            "SELECT has_any_column_privilege(%s, %s, 'UPDATE, INSERT') OR "
-            "has_table_privilege(%s, %s, 'DELETE, TRUNCATE'), "
-            "has_table_privilege(%s, %s, 'INSERT, UPDATE, DELETE, TRUNCATE') OR "
-            "has_table_privilege(%s, %s, 'INSERT, UPDATE, DELETE, TRUNCATE')",
-            [runtime, ATTEMPT, runtime, ATTEMPT, runtime, OBSERVATION, runtime, GATE],
-        )
-        if any(cursor.fetchone()):
-            raise CommandError("Runtime already has privileges on protected columns or tables")
+        for role in (runtime, function_owner):
+            if error := role_boundary_error(cursor, role):
+                raise CommandError(f"{role}: {error}")

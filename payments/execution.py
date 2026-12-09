@@ -14,7 +14,7 @@ from payments.models import (
 )
 from payments.provider_emulator import (
     ACCOUNT_PATTERN, CONVERSION_VERSION, ENVIRONMENT, PROVIDER, EmulatorClient,
-    ProviderRequestRejected, ProviderUncertain, SendTerms, encode_amount,
+    ProviderNotAccepted, ProviderRequestRejected, ProviderUncertain, SendTerms, encode_amount,
 )
 from purchases.services import PurchaseError, _verify_live_hold
 
@@ -117,6 +117,16 @@ def _finish(attempt_id, token, using, *, observed_id=None, outcome="not_authoriz
             return outcome if cursor.fetchone()[0] else "stale"
 
 
+def _confirm_not_accepted(attempt_id, token, decided_at, using):
+    with inventory_transaction(using=using, require_open=False, durable=True):
+        with connections[using].cursor() as cursor:
+            cursor.execute(
+                "SELECT public.payments_confirm_emulator_not_accepted(%s, %s, %s)",
+                [attempt_id, token, decided_at],
+            )
+            return cursor.fetchone()[0]
+
+
 def _terms(attempt):
     return SendTerms(
         attempt.provider_account_ref.merchant_account_key,
@@ -177,6 +187,10 @@ def execute(attempt_id, *, using="default"):
     terms = _terms(attempt)
     try:
         provider_id = client.create_payment(terms) if first_send else client.query_payment(terms)
+    except ProviderNotAccepted as result:
+        if _confirm_not_accepted(attempt_id, token, result.decided_at, using):
+            return "EMULATOR_NOT_ACCEPTED_DEADLINE"
+        provider_id = None
     except (ProviderUncertain, ProviderRequestRejected):
         provider_id = None
     if provider_id is None:

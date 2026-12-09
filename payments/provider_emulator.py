@@ -32,6 +32,12 @@ class ProviderRequestRejected(Exception):
     pass
 
 
+class ProviderNotAccepted(Exception):
+    def __init__(self, decided_at):
+        self.decided_at = decided_at
+        super().__init__("Emulator confirmed that the acceptance window closed without a capture")
+
+
 @dataclass(frozen=True)
 class SendTerms:
     account: str
@@ -82,13 +88,13 @@ class EmulatorClient:
         self.timeout = timeout
 
     def create_payment(self, terms):
-        return self._verified(self._call("/create", asdict(terms)), terms)
+        return self._verified(self._call("/create", asdict(terms), terms), terms)
 
     def query_payment(self, terms):
-        data = self._call("/query", {"account": terms.account, "idempotency_key": terms.idempotency_key})
+        data = self._call("/query", {"account": terms.account, "idempotency_key": terms.idempotency_key}, terms)
         return None if data is None else self._verified(data, terms)
 
-    def _call(self, path, data):
+    def _call(self, path, data, terms):
         # No environment-set host, redirects, proxy, or real provider backend.
         try:
             with closing(HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)) as conn:
@@ -100,13 +106,30 @@ class EmulatorClient:
                 raise ProviderUncertain("Oversized response")
             if status == 404 and path == "/query":
                 return None
-            if status in (409, 410):
-                raise ProviderRequestRejected("Provider rejected the request")
+            if status == 409:
+                raise ProviderRequestRejected("Emulator reported conflicting terms")
+            if status == 410:
+                raise ProviderNotAccepted(self._verified_nonacceptance(json.loads(payload), terms))
             if status != 200:
                 raise ProviderUncertain("Provider response unavailable")
             return json.loads(payload)
         except (OSError, HTTPException, ValueError) as error:
             raise ProviderUncertain("Provider response unavailable") from error
+
+    @staticmethod
+    def _verified_nonacceptance(data, terms):
+        if (
+            not isinstance(data, dict)
+            or data.keys() != {"status", "terms", "decided_at"}
+            or data.get("status") != "NOT_ACCEPTED_DEADLINE"
+            or data.get("terms") != asdict(terms)
+            or not isinstance(data.get("decided_at"), str)
+        ):
+            raise ProviderUncertain("Emulator nonacceptance does not match the original terms")
+        decided_at = datetime.fromisoformat(data["decided_at"])
+        if decided_at.utcoffset() is None or decided_at < _deadline(terms):
+            raise ProviderUncertain("Emulator nonacceptance predates the original deadline")
+        return decided_at
 
     @staticmethod
     def _verified(data, terms):
@@ -129,19 +152,33 @@ class EmulatorLedger:
                 "CREATE TABLE IF NOT EXISTS capture "
                 "(account TEXT NOT NULL, uuid TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY (account, uuid))"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS not_accepted "
+                "(account TEXT NOT NULL, uuid TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY (account, uuid))"
+            )
 
     def create(self, terms):
         deadline = _deadline(terms)
         terms_data = asdict(terms)
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = self._lookup(conn, terms.account, terms.idempotency_key)
+            status, existing = self._lookup(conn, terms.account, terms.idempotency_key)
             if existing is not None:
-                if existing["terms"] != terms_data:
-                    return 409, None
-                return 200, existing
-            if self.clock() >= deadline:
-                return 410, None
+                return (status, existing) if existing["terms"] == terms_data else (409, None)
+            decided_at = self.clock()
+            if decided_at >= deadline:
+                # This durable decision also fences later requests for the same
+                # key if the emulator clock moves backwards or the reply is lost.
+                evidence = {
+                    "terms": terms_data,
+                    "status": "NOT_ACCEPTED_DEADLINE",
+                    "decided_at": decided_at.isoformat(),
+                }
+                conn.execute(
+                    "INSERT INTO not_accepted VALUES (?, ?, ?)",
+                    (terms.account, terms.idempotency_key, json.dumps(evidence)),
+                )
+                return 410, evidence
             payment_id = "emu_" + uuid4().hex
             evidence = {
                 "terms": terms_data,
@@ -158,13 +195,16 @@ class EmulatorLedger:
     def query(self, account, idempotency_key):
         _valid_key(account, idempotency_key)
         with closing(sqlite3.connect(self.path)) as conn:
-            evidence = self._lookup(conn, account, idempotency_key)
-        return (200, evidence) if evidence is not None else (404, None)
+            return self._lookup(conn, account, idempotency_key)
 
     @staticmethod
     def _lookup(conn, account, key):
-        row = conn.execute("SELECT evidence FROM capture WHERE account = ? AND uuid = ?", (account, key)).fetchone()
-        return json.loads(row[0]) if row else None
+        row = conn.execute(
+            "SELECT 200, evidence FROM capture WHERE account = ? AND uuid = ? "
+            "UNION ALL SELECT 410, evidence FROM not_accepted WHERE account = ? AND uuid = ?",
+            (account, key, account, key),
+        ).fetchone()
+        return (row[0], json.loads(row[1])) if row else (404, None)
 
 
 def make_emulator_server(port, ledger):

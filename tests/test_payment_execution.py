@@ -28,7 +28,7 @@ from orders.services import OrderError, create_order
 from payments import dispatcher, execution
 from payments.models import PaymentAttempt, PaymentCaptureObservation, PaymentDispatchGate, PaymentProviderAccount
 from payments.provider_emulator import (
-    CONVERSION_VERSION, ENVIRONMENT, PROVIDER, EmulatorClient, EmulatorLedger, ProviderRequestRejected,
+    CONVERSION_VERSION, ENVIRONMENT, PROVIDER, EmulatorClient, EmulatorLedger, ProviderNotAccepted, ProviderRequestRejected,
     ProviderUncertain, SendTerms, encode_amount, make_emulator_server,
 )
 from payments.services import create_payment_attempt_with_outbox
@@ -106,19 +106,22 @@ if sys.argv[2] == "before_result":
         os._exit(73)
     execution._finish = crash
 app.worker_main(["worker", "--pool=solo", "--concurrency=1", "--loglevel=INFO",
-                 "--without-gossip", "--without-mingle", "-Q", "payment_execution"])
+                 "--without-gossip", "--without-mingle", "-Q", sys.argv[3], "-n", sys.argv[4]])
 """
     starts = 0
 
     @contextmanager
-    def start(mode="", *, merchant=None):
+    def start(
+        mode="", *, merchant=None, rejected=None, enabled=True,
+        queue=dispatcher.PAYMENT_EXECUTION_QUEUE, hostname="payment-test@%h",
+    ):
         nonlocal starts
         starts += 1
         log = tmp_path / f"worker-{starts}.log"
         env = {
             **os.environ, "POSTGRES_DB": database, "POSTGRES_USER": worker,
             "POSTGRES_PASSWORD": password, "PAYMENT_WORKER_DB_ROLE": worker,
-            "PAYMENT_EMULATOR_ENABLED": "1", "PAYMENT_OUTBOX_DISPATCH_ENABLED": "1",
+            "PAYMENT_EMULATOR_ENABLED": "1" if enabled else "0", "PAYMENT_OUTBOX_DISPATCH_ENABLED": "1",
             "PAYMENT_EMULATOR_PORT": str(settings.PAYMENT_EMULATOR_PORT),
             "PAYMENT_EMULATOR_ACCOUNT": merchant or settings.PAYMENT_EMULATOR_ACCOUNT,
             "PAYMENT_EMULATOR_TIMEOUT_SECONDS": str(settings.PAYMENT_EMULATOR_TIMEOUT_SECONDS),
@@ -128,12 +131,17 @@ app.worker_main(["worker", "--pool=solo", "--concurrency=1", "--loglevel=INFO",
         }
         with log.open("wb") as output:
             process = subprocess.Popen(
-                [sys.executable, "-c", source, inventory.PREFIX, mode],
+                [sys.executable, "-c", source, inventory.PREFIX, mode, queue, hostname],
                 env=env, stdout=output, stderr=subprocess.STDOUT,
             )
             try:
                 _wait(lambda: "ready." in log.read_text() or process.poll() is not None, "Worker startup")
-                assert process.poll() is None, log.read_text()
+                if rejected:
+                    assert process.wait(8) != 0
+                    assert "ready." not in log.read_text()
+                    assert rejected in log.read_text()
+                else:
+                    assert process.poll() is None, log.read_text()
                 yield process, log
             finally:
                 if process.poll() is None:
@@ -264,8 +272,19 @@ def test_emulator_scope_deadline_idempotence_and_conflicting_terms(simulator, mo
     assert client.query_payment(terms) == ids[0]
     with pytest.raises(ProviderRequestRejected):
         client.create_payment(replace(terms, amount="102"))
+    rejected = replace(terms, idempotency_key=str(uuid4()))
+    with pytest.raises(ProviderNotAccepted) as error:
+        client.create_payment(rejected)
+    assert error.value.decided_at == deadline
+    monkeypatch.setattr(ledger, "clock", lambda: now)
+    with pytest.raises(ProviderNotAccepted):
+        client.create_payment(rejected)
+    with pytest.raises(ProviderNotAccepted):
+        client.query_payment(rejected)
+    assert EmulatorLedger(ledger.path).query(rejected.account, rejected.idempotency_key)[0] == 410
     with pytest.raises(ProviderRequestRejected):
-        client.create_payment(replace(terms, idempotency_key=str(uuid4())))
+        client.create_payment(replace(rejected, amount="102"))
+    assert client.query_payment(other) is not None
     assert _capture_count(ledger) == 2
 
 
@@ -999,3 +1018,224 @@ def test_restarted_worker_uses_saved_late_observation_without_provider_query(
     assert not queries
     assert attempt.order.status == OrderStatus.PENDING_PAYMENT and attempt.reservation.status == Reservation.Status.HELD
     assert inventory_redis_snapshot(redis_db) == before
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(("table", "grant", "revoke"), [
+    ("payments_paymentprovideraccount", "UPDATE (merchant_account_key)", "UPDATE (merchant_account_key)"),
+    ("payments_paymentdispatchgate", "UPDATE", "UPDATE"),
+    ("payments_paymentcaptureobservation", "INSERT (provider_collection_id)", "INSERT (provider_collection_id)"),
+    ("payments_paymentdispatchoutbox", "UPDATE (payment_attempt_id)", "UPDATE (payment_attempt_id)"),
+    ("orders_order", "UPDATE (status)", "UPDATE (status)"),
+])
+def test_worker_refuses_start_with_excess_effective_privileges(runtime_role, runtime_worker, table, grant, revoke):
+    worker, _, _ = runtime_role
+    # Table-level PUBLIC grants must count even when the login has no explicit grant.
+    grantee = sql.SQL("PUBLIC") if table == "payments_paymentdispatchgate" else sql.Identifier(worker)
+    grant_sql = sql.SQL(f"GRANT {grant} ON {{}} TO {{}}").format(sql.Identifier(table), grantee)
+    revoke_sql = sql.SQL(f"REVOKE {revoke} ON {{}} FROM {{}}").format(sql.Identifier(table), grantee)
+    with connection.cursor() as cursor:
+        cursor.execute(grant_sql)
+    try:
+        with runtime_worker(rejected=f"forbidden effective privileges on {table}"):
+            pass
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(revoke_sql)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_refuses_start_if_runtime_owns_provider_account(runtime_role, runtime_worker):
+    worker, _, _ = runtime_role
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL("ALTER TABLE payments_paymentprovideraccount OWNER TO {}").format(sql.Identifier(worker)))
+    try:
+        with runtime_worker(rejected="protected table ownership"):
+            pass
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(sql.SQL("ALTER TABLE payments_paymentprovideraccount OWNER TO {}").format(
+                sql.Identifier(connection.settings_dict["USER"]),
+            ))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("lose_reply", [False, True])
+def test_worker_handles_verified_deadline_nonacceptance(
+    payment, simulator, runtime_worker, redis_db, monkeypatch, lose_reply,
+):
+    attempt, account = payment
+    ledger, _ = simulator
+    original_create = ledger.create
+    original_query = ledger.query
+    sent, queried = [], []
+
+    def create(terms):
+        sent.append(terms)
+        assert (terms.account, terms.idempotency_key) == (account.merchant_account_key, str(attempt.pk))
+        # Advance only the emulator clock to the exact acceptance cutoff.
+        ledger.clock = lambda: datetime.fromisoformat(terms.acceptance_deadline)
+        result = original_create(terms)
+        assert result[0] == 410
+        if lose_reply:
+            raise ConnectionAbortedError("synthetic nonacceptance reply lost")
+        return result
+
+    def query(account, idempotency_key):
+        queried.append((account, idempotency_key))
+        return original_query(account, idempotency_key)
+
+    monkeypatch.setattr(ledger, "create", create)
+    monkeypatch.setattr(ledger, "query", query)
+    before = inventory_redis_snapshot(redis_db)
+    target = "UNKNOWN" if lose_reply else "FAILED"
+    with runtime_worker() as (_, log):
+        _wake_until(lambda: PaymentAttempt.objects.filter(pk=attempt.pk, status=target).exists(), target)
+        outcome = "EMULATOR_UNCERTAIN" if lose_reply else "EMULATOR_NOT_ACCEPTED_DEADLINE"
+        _wait(lambda: outcome in log.read_text(), "Worker result")
+    if lose_reply:
+        _account("merchant-b")
+        _expire_lease(attempt)
+        _due_outbox(attempt)
+        with runtime_worker(merchant="merchant-b"):
+            _wake_until(lambda: PaymentAttempt.objects.filter(pk=attempt.pk, status="FAILED").exists(), "410 from query")
+
+    attempt.refresh_from_db()
+    assert queried == ([(account.merchant_account_key, str(attempt.pk))] if lose_reply else [])
+    assert len(sent) == 1
+    assert attempt.status == "FAILED" and attempt.failure_code == "EMULATOR_NOT_ACCEPTED_DEADLINE"
+    assert attempt.provider_account_ref_id == account.pk and attempt.provider_dispatch_started_at is not None
+    assert attempt.failed_at is not None and attempt.provider_payment_id is None and attempt.next_reconcile_at is None
+    assert attempt.reconciliation_lease_token is None and attempt.dispatch_lease_token is None
+    assert bool(attempt.last_reconciled_at) == lose_reply
+    assert PaymentAttempt.objects.count() == 1 and not PaymentCaptureObservation.objects.exists()
+    assert _capture_count(ledger) == 0
+    assert attempt.order.status == OrderStatus.PENDING_PAYMENT and attempt.order.paid_at is None
+    assert attempt.reservation.status == Reservation.Status.HELD
+    assert inventory_redis_snapshot(redis_db) == before
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("response", ["409", "410-without-proof", "410-wrong-key", "410-early"])
+def test_worker_keeps_uncertain_rejections_scheduled(
+    payment, simulator, runtime_worker, redis_db, monkeypatch, response,
+):
+    attempt, account = payment
+    ledger, _ = simulator
+    calls = []
+
+    def create(terms):
+        calls.append(terms)
+        if response == "409":
+            return 409, None
+        if response == "410-without-proof":
+            return 410, None
+        terms_data = vars(terms).copy()
+        decided_at = datetime.fromisoformat(terms.acceptance_deadline)
+        if response == "410-wrong-key":
+            terms_data["idempotency_key"] = str(uuid4())
+        if response == "410-early":
+            decided_at -= timedelta(microseconds=1)
+        return 410, {"status": "NOT_ACCEPTED_DEADLINE", "terms": terms_data, "decided_at": decided_at.isoformat()}
+
+    monkeypatch.setattr(ledger, "create", create)
+    before = inventory_redis_snapshot(redis_db)
+    with runtime_worker():
+        _wake_until(lambda: PaymentAttempt.objects.filter(pk=attempt.pk, status="UNKNOWN").exists(), "Uncertain result")
+    attempt.refresh_from_db()
+    assert [(terms.account, terms.idempotency_key) for terms in calls] == [(account.merchant_account_key, str(attempt.pk))]
+    assert attempt.next_reconcile_at is not None and attempt.failed_at is None
+    assert _capture_count(ledger) == 0 and not PaymentCaptureObservation.objects.exists()
+    assert attempt.order.paid_at is None and attempt.reservation.status == Reservation.Status.HELD
+    assert inventory_redis_snapshot(redis_db) == before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_terminal_nonacceptance_respects_token_and_existing_capture_observation(payment):
+    attempt, _ = payment
+    token = execution._claim(attempt.pk, "default")
+    assert execution._authorize(attempt, token, encode_amount(attempt.amount, attempt.currency), "default")
+    attempt.refresh_from_db()
+    decided_at = attempt.provider_acceptance_deadline
+    _expire_lease(attempt)
+    replacement = execution._claim(attempt.pk, "default")
+    assert replacement and replacement != token
+    assert not execution._confirm_not_accepted(attempt.pk, token, decided_at, "default")
+    captured_id = "emu_" + uuid4().hex
+    assert execution._finish(attempt.pk, token, "default", observed_id=captured_id) == "stale"
+    assert not execution._confirm_not_accepted(attempt.pk, replacement, decided_at, "default")
+    assert execution._finish(attempt.pk, replacement, "default", observed_id=captured_id) == "EMULATOR_CAPTURED"
+    attempt.refresh_from_db()
+    assert attempt.status == "PENDING" and attempt.provider_payment_id == captured_id
+
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_refuses_grantable_outbox_columns(runtime_role, runtime_worker):
+    worker, _, _ = runtime_role
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL(
+            "GRANT UPDATE (published_at) ON payments_paymentdispatchoutbox TO {} WITH GRANT OPTION"
+        ).format(sql.Identifier(worker)))
+    with runtime_worker(rejected="forbidden effective privileges on payments_paymentdispatchoutbox"):
+        pass
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_refuses_create_in_another_application_schema(runtime_role, runtime_worker):
+    worker, _, _ = runtime_role
+    schema = sql.Identifier("payment_metadata_fixture")
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+        cursor.execute(sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(schema, sql.Identifier(worker)))
+    try:
+        with runtime_worker(rejected="DDL rights"):
+            pass
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(sql.SQL("DROP SCHEMA {}").format(schema))
+
+
+@pytest.mark.parametrize("attribute", ["search_path", "execute"])
+@pytest.mark.django_db(transaction=True)
+def test_worker_refuses_controlled_function_metadata_drift(runtime_role, runtime_worker, attribute):
+    worker, _, _ = runtime_role
+    signature = sql.SQL("public.payments_confirm_emulator_not_accepted(uuid, uuid, timestamptz)")
+    with connection.cursor() as cursor:
+        if attribute == "search_path":
+            cursor.execute(sql.SQL("ALTER FUNCTION {} SET search_path TO pg_catalog").format(signature))
+        else:
+            cursor.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {} WITH GRANT OPTION").format(
+                signature, sql.Identifier(worker),
+            ))
+    try:
+        with runtime_worker(rejected="unexpected execution or search_path metadata"):
+            pass
+    finally:
+        if attribute == "search_path":
+            with connection.cursor() as cursor:
+                cursor.execute(sql.SQL("ALTER FUNCTION {} SET search_path TO pg_catalog, pg_temp").format(signature))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_disabled_worker_does_not_subscribe_to_payment_queue(payment, runtime_worker, settings):
+    attempt, _ = payment
+    queue = dispatcher.PAYMENT_EXECUTION_QUEUE
+    with Redis.from_url(settings.CELERY_BROKER_URL) as broker:
+        app.send_task(dispatcher.PAYMENT_EXECUTION_TASK, args=[str(attempt.pk)], queue=queue)
+        assert broker.llen(queue) == 1
+        with runtime_worker(enabled=False, rejected="Payment execution queue requires PAYMENT_EMULATOR_ENABLED"):
+            pass
+        assert broker.llen(queue) == 1
+
+        hostname = "unrelated-test@" + uuid4().hex
+        with runtime_worker(enabled=False, queue="celery", hostname=hostname) as (_, log):
+            reply = app.control.add_consumer(queue, destination=[hostname], reply=True, timeout=5)
+            assert reply and hostname in reply[0]
+            _wait(lambda: "Payment queue subscription refused" in log.read_text(), "Payment subscription decision")
+            active = app.control.inspect(destination=[hostname], timeout=5).active_queues()
+            assert {entry["name"] for entry in active[hostname]} == {"celery"}
+            assert broker.llen(queue) == 1
+        broker.delete(queue)
+    attempt.refresh_from_db()
+    assert attempt.dispatch_attempts == 0 and attempt.provider_dispatch_started_at is None
