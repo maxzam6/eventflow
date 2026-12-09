@@ -126,6 +126,11 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
+# M2 is disabled unless this deployment explicitly selects an isolated Emulator generation.
+PAYMENT_M2_LOCAL = os.environ.get("PAYMENT_M2_LOCAL") == "1"
+PAYMENT_M2_GENERATION = os.environ.get("PAYMENT_M2_GENERATION", "")
+PAYMENT_M2_REDIS_ADMIN_URL = os.environ.get("PAYMENT_M2_REDIS_ADMIN_URL", "")
+
 PAYMENT_EMULATOR_ENABLED = os.environ.get("PAYMENT_EMULATOR_ENABLED") == "1"
 PAYMENT_WORKER_DB_ROLE = os.environ.get("PAYMENT_WORKER_DB_ROLE", "")
 PAYMENT_EMULATOR_PORT = int(os.environ.get("PAYMENT_EMULATOR_PORT", "56787"))
@@ -149,6 +154,13 @@ if PAYMENT_OUTBOX_DISPATCH_ENABLED:
         "options": (
             {"expires": 15, "queue": "payment_execution"} if PAYMENT_EMULATOR_ENABLED else {"expires": 15}
         ),
+    }
+
+if PAYMENT_M2_LOCAL and PAYMENT_EMULATOR_ENABLED:
+    CELERY_BEAT_SCHEDULE["scan-payment-fulfillment"] = {
+        "task": "payments.tasks.scan_payment_fulfillment",
+        "schedule": 15.0,
+        "options": {"expires": 15, "queue": "payment_fulfillment"},
     }
 
 WAITING_ROOM_REDIS_URL = os.environ.get("WAITING_ROOM_REDIS_URL", "redis://127.0.0.1:56380/2")

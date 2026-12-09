@@ -4,7 +4,7 @@ from psycopg import sql
 
 
 from payments.worker_permissions import (
-    ACCOUNT, ATTEMPT, CONTROL, EXPIRY, FUNCTIONS, GATE, HOLD, OBSERVATION, ORDER, OUTBOX,
+    ACCOUNT, ATTEMPT, CAPTURE_CONFLICT, COHORT, CONTROL, EXPIRY, FUNCTIONS, GATE, HOLD, OBSERVATION, ORDER, OUTBOX, REQUEST,
     OUTBOX_UPDATES, RELEASE, RUNTIME_READS, role_boundary_error, runtime_privilege_error,
 )
 
@@ -50,7 +50,7 @@ class Command(BaseCommand):
             ).format(sql.Identifier(runtime)))
             _grant(cursor, f"UPDATE ({', '.join(OUTBOX_UPDATES)}) ON {OUTBOX}", runtime)
 
-            _grant(cursor, f"SELECT ON {ATTEMPT}, {GATE}, {ACCOUNT}, {HOLD}, {ORDER}, {CONTROL}, {RELEASE}, {EXPIRY}", function_owner)
+            _grant(cursor, f"SELECT ON {ATTEMPT}, {GATE}, {ACCOUNT}, {HOLD}, {ORDER}, {CONTROL}, {RELEASE}, {EXPIRY}, {COHORT}, {REQUEST}", function_owner)
             _grant(cursor, (
                 f"UPDATE ({', '.join(PROTECTED + RESULT_COLUMNS + LEASE_COLUMNS)}, "
                 f"dispatch_attempts, reconciliation_attempts, updated_at) ON {ATTEMPT}"
@@ -59,7 +59,7 @@ class Command(BaseCommand):
             _grant(cursor, f"UPDATE (id) ON {HOLD}", function_owner)
             _grant(cursor, f"UPDATE (order_id, status, updated_at) ON {ORDER}", function_owner)
             _grant(cursor, f"UPDATE (enabled) ON {GATE}", function_owner)
-            _grant(cursor, f"SELECT, INSERT ON {OBSERVATION}", function_owner)
+            _grant(cursor, f"SELECT, INSERT ON {OBSERVATION}, {CAPTURE_CONFLICT}", function_owner)
             _grant(cursor, "USAGE ON SEQUENCE public.payments_paymentcaptureobservation_id_seq", function_owner)
             for signature in FUNCTIONS:
                 cursor.execute(sql.SQL("ALTER FUNCTION " + signature + " OWNER TO {}").format(sql.Identifier(function_owner)))

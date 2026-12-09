@@ -29,3 +29,13 @@ def execute_payment_attempt(attempt_id):
         _require_payment_worker_role()
     # The Outbox rediscovers eligible attempts even when delivery disappears.
     return execute(attempt_id)
+
+
+
+@shared_task
+def scan_payment_fulfillment():
+    if not settings.PAYMENT_M2_LOCAL or not settings.PAYMENT_EMULATOR_ENABLED:
+        return None
+    from payments.m2 import scan
+
+    return scan()

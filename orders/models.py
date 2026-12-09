@@ -24,6 +24,7 @@ class Order(models.Model):
     order_id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     purchase_request = models.OneToOneField("purchases.PurchaseRequest", on_delete=models.PROTECT, related_name="order")
     reservation = models.ForeignKey("inventory.Reservation", on_delete=models.PROTECT, related_name="orders")
+    payment_protocol = models.CharField(max_length=2, null=True, editable=False)
     amount = models.DecimalField(max_digits=36, decimal_places=3)
     currency = models.CharField(max_length=3)
     status = models.CharField(max_length=15, choices=OrderStatus, default=OrderStatus.PENDING_PAYMENT)

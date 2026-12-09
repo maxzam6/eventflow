@@ -52,6 +52,7 @@ class PaymentAttempt(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     order = models.ForeignKey("orders.Order", on_delete=models.PROTECT, related_name="payment_attempts", db_index=False)
     reservation = models.ForeignKey("inventory.Reservation", on_delete=models.PROTECT, related_name="payment_attempts")
+    payment_protocol = models.CharField(max_length=2, null=True, editable=False)
     attempt_number = models.PositiveIntegerField()
     provider = models.CharField(max_length=32)
     provider_account_ref = models.ForeignKey(
@@ -204,6 +205,104 @@ class PaymentCaptureObservation(models.Model):
                 fields=["provider_account", "provider_collection_id"], name="payment_observation_collection_key",
             ),
         ]
+
+
+class PaymentCaptureConflict(models.Model):
+    payment_attempt = models.ForeignKey(PaymentAttempt, on_delete=models.PROTECT, related_name="capture_conflicts")
+    provider_account = models.ForeignKey(PaymentProviderAccount, on_delete=models.PROTECT)
+    provider_collection_id = models.CharField(max_length=128)
+    observed_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["payment_attempt", "provider_collection_id"], name="payment_m2_conflict_key"),
+        ]
+
+
+class PaymentCollectionEvidence(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    observation = models.OneToOneField(PaymentCaptureObservation, on_delete=models.PROTECT)
+    provider_account = models.ForeignKey(PaymentProviderAccount, on_delete=models.PROTECT)
+    provider_collection_id = models.CharField(max_length=128)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider_account", "provider_collection_id"], name="payment_m2_collection_key"),
+            models.CheckConstraint(condition=Q(provider_collection_id__regex=r"^emu_[0-9a-f]{32}$"),
+                                   name="payment_m2_collection_id"),
+        ]
+
+
+class PaymentSuccessIntent(models.Model):
+    class Status(models.TextChoices):
+        PREPARED = "PREPARED", "Prepared"
+        DISPATCHING = "DISPATCHING", "Dispatching"
+        APPLIED = "APPLIED", "Applied"
+        COMPENSATION_REQUIRED = "COMPENSATION_REQUIRED", "Compensation required"
+
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    payment_attempt = models.OneToOneField(PaymentAttempt, on_delete=models.PROTECT)
+    order = models.ForeignKey("orders.Order", on_delete=models.PROTECT)
+    reservation = models.ForeignKey("inventory.Reservation", on_delete=models.PROTECT)
+    collection_evidence = models.OneToOneField(PaymentCollectionEvidence, on_delete=models.PROTECT)
+    status = models.CharField(max_length=21, choices=Status, default=Status.PREPARED)
+    operation_id = models.UUIDField(null=True, unique=True, editable=False)
+    authorization = models.JSONField(null=True, editable=False)
+    authorizing_xid = models.TextField(null=True, editable=False)
+    applied_receipt = models.OneToOneField("PaymentReceiptVerification", null=True, on_delete=models.PROTECT)
+    freeze_reason = models.CharField(max_length=64, default="", blank=True)
+    next_action_at = models.DateTimeField(default=timezone.now)
+    guard_cleared_at = models.DateTimeField(null=True, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["reservation"], condition=Q(status__in=["DISPATCHING", "APPLIED"]),
+                                    name="payment_m2_one_authorization"),
+            models.UniqueConstraint(fields=["operation_id", "reservation"], name="payment_m2_authorization_key"),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__in=["PREPARED", "COMPENSATION_REQUIRED"], operation_id__isnull=True,
+                      authorization__isnull=True, authorizing_xid__isnull=True, applied_receipt__isnull=True)
+                    | Q(status="DISPATCHING", operation_id__isnull=False, authorization__isnull=False,
+                        authorizing_xid__isnull=False, applied_receipt__isnull=True)
+                    | Q(status="APPLIED", operation_id__isnull=False, authorization__isnull=False,
+                        authorizing_xid__isnull=False, applied_receipt__isnull=False)
+                ),
+                name="payment_m2_intent_fields",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["next_action_at", "id"], condition=Q(freeze_reason="", guard_cleared_at__isnull=True),
+                         name="payment_m2_confirm_backlog"),
+        ]
+
+
+class PaymentReceiptVerification(models.Model):
+    operation_id = models.UUIDField(primary_key=True, editable=False)
+    reservation = models.ForeignKey("inventory.Reservation", on_delete=models.PROTECT)
+    source = models.CharField(max_length=16)
+    canonical_version = models.PositiveSmallIntegerField()
+    payload = models.JSONField()
+    payload_hash = models.CharField(max_length=64)
+    executed_at_ms = models.BigIntegerField()
+    verified_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            # Offline receipt publication stays closed until the epoch and recovery role are approved.
+            models.CheckConstraint(condition=Q(source="REDIS_EXECUTION", canonical_version=1, executed_at_ms__gte=0,
+                                               payload_hash__regex=r"^[0-9a-f]{64}$"), name="payment_m2_online_receipt"),
+        ]
+
+
+def unresolved_capture(reservation_id, using, *, exclude_attempt=None):
+    observations = PaymentCaptureObservation.objects.using(using).filter(payment_attempt__reservation_id=reservation_id)
+    conflicts = PaymentCaptureConflict.objects.using(using).filter(payment_attempt__reservation_id=reservation_id)
+    if exclude_attempt is not None:
+        observations = observations.exclude(payment_attempt_id=exclude_attempt)
+        conflicts = conflicts.exclude(payment_attempt_id=exclude_attempt)
+    return observations.exists() or conflicts.exists()
 
 
 def nonfailed_payment_attempts(using):

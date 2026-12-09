@@ -12,6 +12,7 @@ FUNCTIONS = (
     "public.payments_claim_emulator_execution(uuid, integer)",
     "public.payments_close_unsent_emulator_attempt(uuid, uuid)",
     "public.payments_confirm_emulator_not_accepted(uuid, uuid, timestamptz)",
+    "public.payments_record_m2_capture(uuid, text)",
 )
 ATTEMPT = "public.payments_paymentattempt"
 GATE = "public.payments_paymentdispatchgate"
@@ -24,8 +25,14 @@ CONTROL = "public.inventory_inventorycontrol"
 REQUEST = "public.inventory_inventoryrequest"
 RELEASE = "public.orders_orderreleaseintent"
 EXPIRY = "public.inventory_reservationexpiryintent"
-RUNTIME_READS = (ATTEMPT, OUTBOX, ACCOUNT, CONTROL, HOLD, REQUEST, OBSERVATION)
-PROTECTED_TABLES = (*RUNTIME_READS, GATE, ORDER, RELEASE, EXPIRY, "public.django_migrations")
+COHORT = "public.inventory_inventorym2gate"
+CAPTURE_CONFLICT = "public.payments_paymentcaptureconflict"
+RUNTIME_READS = (ATTEMPT, OUTBOX, ACCOUNT, CONTROL, HOLD, REQUEST, OBSERVATION, COHORT, CAPTURE_CONFLICT)
+PROTECTED_TABLES = (
+    *RUNTIME_READS, GATE, ORDER, RELEASE, EXPIRY, "public.django_migrations",
+    "public.payments_paymentcollectionevidence", "public.payments_paymentsuccessintent",
+    "public.payments_paymentreceiptverification",
+)
 OUTBOX_UPDATES = (
     "status", "publish_attempts", "next_attempt_at", "publish_lease_until",
     "publish_lease_token", "published_at", "last_error", "updated_at",

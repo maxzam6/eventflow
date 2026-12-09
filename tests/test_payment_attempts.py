@@ -419,9 +419,11 @@ def test_payment_migrations_reverse_and_reapply_without_touching_orders(order):
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
-        executor.migrate(before)
+        legacy_state = executor.migrate(before)
         assert _schema() == ((False, False, False), {})
-        assert Order.objects.values().get(pk=order.pk) == order_before
+        legacy_order = legacy_state.apps.get_model("orders", "Order").objects.values().get(pk=order.pk)
+        assert "payment_protocol" not in legacy_order
+        assert legacy_order == {key: value for key, value in order_before.items() if key != "payment_protocol"}
 
         MigrationExecutor(connection).migrate(latest)
         objects, definitions = _schema()

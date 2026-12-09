@@ -11,6 +11,7 @@ from django.db.models import Exists, OuterRef
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from payments.models import PaymentSuccessIntent
 from orders.models import OrderReleaseIntent, OrderStatus
 from orders.release_intents import expire_orders, persist_release
 from payments.models import nonfailed_payment_attempts
@@ -97,6 +98,10 @@ def rebuild_inventory(*, confirm=False, using="default"):
     with services.redis_client(
         settings.INVENTORY_REDIS_URL, settings.INVENTORY_REDIS_TIMEOUT, decode_responses=True,
     ) as redis, recovery_lock(using=using):
+        if PaymentSuccessIntent.objects.using(using).filter(
+            status__in=[PaymentSuccessIntent.Status.DISPATCHING, PaymentSuccessIntent.Status.APPLIED],
+        ).exists():
+            raise RecoveryError("M2 consumption requires verified recovery evidence; namespace rebuild is disabled")
         if not confirm:
             return _build_plan(redis, using).report()
         return _replace_inventory(redis, using)
@@ -488,7 +493,7 @@ def _persist_reconciled(plan, using):
         if result["status"] == InventoryRequest.Status.HELD:
             Reservation.objects.using(using).create(
                 id=UUID(result["reservation_id"]), request=request, ticket_type_id=request.ticket_type_id,
-                user_id=request.user_id, quantity=request.quantity,
+                user_id=request.user_id, quantity=request.quantity, payment_protocol=request.payment_protocol,
                 expires_at=EPOCH + timedelta(milliseconds=result["expires_at_ms"]),
             )
         request.status = result["status"]

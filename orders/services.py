@@ -9,6 +9,7 @@ from django.db import IntegrityError, OperationalError
 from django.utils import timezone
 
 from inventory.coordination import inventory_transaction
+from inventory.m2 import consumption_pending, require_mutable_hold
 from inventory.models import Reservation
 from payments.models import nonfailed_payment_attempts
 from purchases.quotes import validate_locked_amount
@@ -67,6 +68,7 @@ def create_order(request_id, *, user_id, idempotency_key=None):
 
             _check_deadlines(reservation, purchase, timezone.now())
             active = Order.objects.select_for_update().filter(BLOCKING_ORDER, reservation=reservation).first()
+            require_mutable_hold(reservation)
             created_at = _verify_live_hold(reservation)
             _check_deadlines(reservation, purchase, created_at)
             expires_at = min(created_at + _payment_ttl(), reservation.expires_at)
@@ -80,7 +82,7 @@ def create_order(request_id, *, user_id, idempotency_key=None):
                 _supersede(active)
 
             order = Order.objects.create(
-                purchase_request=purchase, reservation=reservation, amount=amount,
+                purchase_request=purchase, reservation=reservation, amount=amount, payment_protocol=reservation.payment_protocol,
                 currency=purchase.target_currency, created_at=created_at, expires_at=expires_at,
                 idempotency_key=idempotency_key,
             )
@@ -146,6 +148,8 @@ def cancel_order(order_id, user_id, using="default") -> OrderCancellationResult:
                 reconciled_expiry = order.status == OrderStatus.RECONCILING
 
             if not reconciled_expiry:
+                if reservation.payment_protocol and consumption_pending(reservation.pk, using):
+                    raise OrderCancellationDenied("ORDER_PAYMENT_ATTEMPT_EXISTS")
                 result = _cancellation_result(order, reservation, intent)
                 if result is not None:
                     return result

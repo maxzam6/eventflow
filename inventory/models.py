@@ -7,6 +7,23 @@ from django.utils import timezone
 ADMISSION_SESSION_UNIQUE = "inventory_request_admission_session_unique"
 
 
+M2_PROTOCOL = "M2"
+
+
+class InventoryM2Gate(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    accepting = models.BooleanField(default=False)
+    generation = models.UUIDField()
+    writer_role = models.CharField(max_length=63)
+    payment_role = models.CharField(max_length=63)
+    verifier_role = models.CharField(max_length=63)
+    redis_writer = models.CharField(max_length=63)
+    rollout_digest = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(pk=1), name="inventory_m2_gate_singleton")]
+
+
 class TicketType(models.Model):
     event = models.ForeignKey("events.Event", on_delete=models.CASCADE, related_name="ticket_types")
     name = models.CharField(max_length=200)
@@ -43,6 +60,7 @@ class Reservation(models.Model):
     request = models.OneToOneField(
         "InventoryRequest", on_delete=models.PROTECT, db_column="request_id", related_name="reservation",
     )
+    payment_protocol = models.CharField(max_length=2, null=True, editable=False)
     quantity = models.PositiveIntegerField()
     status = models.CharField(max_length=8, choices=Status, default=Status.HELD)
     expires_at = models.DateTimeField()
@@ -103,6 +121,8 @@ class InventoryRequest(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     quantity = models.PositiveIntegerField()
     ttl_ms = models.PositiveIntegerField()
+    payment_protocol = models.CharField(max_length=2, null=True, editable=False)
+    writer_generation = models.UUIDField(null=True, editable=False)
     status = models.CharField(max_length=18, choices=Status, default=Status.PENDING)
     result = models.JSONField(null=True, default=None)
     admission_session_id = models.CharField(max_length=43, null=True, editable=False)

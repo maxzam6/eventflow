@@ -6,6 +6,7 @@ from django.db.models import Case, Exists, OuterRef, Value, When
 from django.utils import timezone
 
 from inventory.coordination import inventory_operation, inventory_transaction
+from inventory.m2 import consumption_pending, require_mutable_hold
 from inventory.models import Reservation, ReservationExpiryIntent
 from inventory.relation_checks import epoch_ms, request_relation_error, valid_release_decision
 from inventory.services import Inventory
@@ -92,6 +93,7 @@ def _dispatch_prepared_release(recorded, using):
             if reservation.status != Reservation.Status.HELD:
                 return _reject(intent, using)
             _require_no_payment_attempt(reservation, using)
+            require_mutable_hold(reservation, using)
             intent.status = OrderReleaseIntent.Status.DISPATCHING
             intent.save(update_fields=["status", "updated_at"], using=using)
 
@@ -123,6 +125,7 @@ def _dispatch_release(intent, order, reservation, using):
     if intent.status != OrderReleaseIntent.Status.DISPATCHING or reservation.status != Reservation.Status.HELD:
         raise ReleaseIntentConflict("Dispatch no longer owns a held reservation")
     _require_no_payment_attempt(reservation, using)
+    require_mutable_hold(reservation, using)
     engine = Inventory(reservation.ticket_type_id)
     deadline = epoch_ms(reservation.expires_at)
     receipt = engine.release(
@@ -154,6 +157,8 @@ def _dispatch_release(intent, order, reservation, using):
         expire_orders([reservation.pk], using)
         intent.refresh_from_db()
     elif status == Reservation.Status.CONSUMED:
+        if reservation.payment_protocol:
+            raise ReleaseIntentConflict("Only M2 confirmation can consume this reservation")
         reservation.status = status
         reservation.save(update_fields=["status"], using=using)
         _reject(intent, using)
@@ -207,6 +212,8 @@ def _require_pending_order(order):
 
 
 def _require_no_payment_attempt(reservation, using):
+    if reservation.payment_protocol and consumption_pending(reservation.pk, using):
+        raise ReleaseIntentConflict("M2 consumption owns this reservation")
     if nonfailed_payment_attempts(using).filter(reservation=reservation).exists():
         raise ReleaseIntentConflict("Reservation has a non-failed payment attempt")
 

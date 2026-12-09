@@ -589,12 +589,16 @@ def test_recovery_rechecks_expiry_before_opening_writes(redis_db, monkeypatch):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_beat_entry_reaches_a_real_celery_worker(redis_db, settings):
+def test_beat_entry_reaches_a_real_celery_worker(redis_db, settings, monkeypatch):
+    import logging
+
     from celery.beat import ScheduleEntry, Scheduler
     from celery.contrib.testing.worker import start_worker
 
     from eventflow.celery import app
 
+    # An in-process Celery worker must leave pytest's root log handlers installed.
+    monkeypatch.setitem(app.conf, "worker_hijack_root_logger", False)
     ticket = TicketType.objects.create(
         event=Event.objects.create(name="Beat", slug="beat"), name="Standard", price="2.00", capacity=4,
     )
@@ -607,6 +611,7 @@ def test_beat_entry_reaches_a_real_celery_worker(redis_db, settings):
     try:
         with start_worker(
             app, queues=[queue], perform_ping_check=False, shutdown_timeout=10,
+            loglevel=logging.getLogger().getEffectiveLevel(),
         ):
             scheduler.apply_async(entry, advance=False)
             limit = monotonic() + 8

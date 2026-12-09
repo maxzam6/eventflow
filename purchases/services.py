@@ -4,6 +4,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from inventory.coordination import inventory_transaction
+from inventory.m2 import require_mutable_hold
 from inventory.models import Reservation
 from inventory.relation_checks import EPOCH, epoch_ms, request_relation_error
 from inventory.services import Inventory
@@ -78,6 +79,7 @@ def _create_revision(reservation_id, source, user_id, idempotency_key, target_cu
         if source is not None and current is None:
             raise PurchaseError("PURCHASE_VERSION_CONFLICT", 409)
 
+        require_mutable_hold(reservation)
         now = _verify_live_hold(reservation)
         product = _product_snapshot(reservation, source, original_currency)
         quote = quotes.quote_values(

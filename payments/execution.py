@@ -8,9 +8,10 @@ from django.db.models.functions import Now
 
 from inventory.coordination import InventoryPaused, inventory_transaction
 from inventory.services import InventoryUnavailable
-from inventory.models import Reservation
+from inventory.models import M2_PROTOCOL, Reservation
 from payments.models import (
     PaymentAttempt, PaymentAttemptStatus as Status, PaymentCaptureObservation, PaymentDispatchGate, PaymentProviderAccount,
+    unresolved_capture,
 )
 from payments.provider_emulator import (
     ACCOUNT_PATTERN, CONVERSION_VERSION, ENVIRONMENT, PROVIDER, EmulatorClient,
@@ -82,6 +83,8 @@ def _authorize(attempt, token, amount, using):
         current = _owned_current(attempt.pk, token, using).first()
         if current is None or current.provider_dispatch_started_at is not None:
             return False
+        if unresolved_capture(reservation.pk, using, exclude_attempt=current.pk):
+            return False
         account = current.provider_account_ref
         if account is None:
             account = PaymentProviderAccount.objects.using(using).filter(
@@ -102,6 +105,9 @@ def _finish(attempt_id, token, using, *, observed_id=None, outcome="not_authoriz
     with inventory_transaction(using=using, require_open=False, durable=True):
         with connections[using].cursor() as cursor:
             if observed_id is not None:
+                cursor.execute("SELECT public.payments_lock_emulator_hold(%s)", [attempt_id])
+                if not cursor.fetchone()[0]:
+                    return "EMULATOR_ID_MISMATCH"
                 # Verified facts survive a stale lease, while the finish
                 # function checks the current owner separately.
                 cursor.execute("SELECT public.payments_observe_emulator_capture(%s, %s)", [attempt_id, observed_id])
@@ -138,6 +144,14 @@ def _terms(attempt):
     )
 
 
+def _record_capture(attempt, token, observed_id, using):
+    if attempt.payment_protocol != M2_PROTOCOL:
+        return _finish(attempt.pk, token, using, observed_id=observed_id)
+    from payments.m2 import record_capture
+
+    return record_capture(attempt.pk, observed_id, using=using)
+
+
 def execute(attempt_id, *, using="default"):
     if not settings.PAYMENT_EMULATOR_ENABLED:
         return "disabled"
@@ -148,6 +162,14 @@ def execute(attempt_id, *, using="default"):
     if not connections[using].get_autocommit():
         raise RuntimeError("Payment execution requires an autocommit connection")
     client = EmulatorClient(settings.PAYMENT_EMULATOR_PORT, settings.PAYMENT_EMULATOR_TIMEOUT_SECONDS)
+    if _attempts(using).filter(pk=attempt_id, payment_protocol=M2_PROTOCOL).exists():
+        from inventory.m2 import runtime_gate
+        from payments.models import PaymentCaptureConflict
+
+        runtime_gate(using, role="payment")
+        if (PaymentCaptureConflict.objects.using(using).filter(payment_attempt_id=attempt_id).exists()
+                or PaymentCaptureObservation.objects.using(using).filter(payment_attempt_id=attempt_id).exists()):
+            return "M2_CAPTURE_QUEUED"
     token = _claim(attempt_id, using)
     if token is None:
         return "not_claimed"
@@ -195,6 +217,4 @@ def execute(attempt_id, *, using="default"):
         provider_id = None
     if provider_id is None:
         return _finish(attempt_id, token, using, outcome="EMULATOR_UNCERTAIN")
-    # M2 owns success/fulfilment. PENDING plus immutable observed evidence is
-    # the handoff state and is excluded from the execution redelivery scanner.
-    return _finish(attempt_id, token, using, observed_id=provider_id)
+    return _record_capture(attempt, token, provider_id, using)

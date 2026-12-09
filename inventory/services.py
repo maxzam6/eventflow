@@ -88,6 +88,17 @@ class Inventory:
             "expire", str(UUID(str(reservation_id))), str(UUID(str(operation_id))), quantity, expires_at_ms,
         )
 
+    def consume(self, reservation_id: UUID, operation_id: UUID, authorization, *, first=False) -> dict:
+        return self._run(
+            "consume", str(reservation_id), str(operation_id), json.dumps(authorization), "first" if first else "replay",
+        )
+
+    def repair_consume_guard(self, reservation_id: UUID, operation_id: UUID, authorization) -> dict:
+        return self._run("repair_consume_guard", str(reservation_id), str(operation_id), json.dumps(authorization))
+
+    def clear_consume_guard(self, reservation_id: UUID, operation_id: UUID, authorization) -> dict:
+        return self._run("clear_consume_guard", str(reservation_id), str(operation_id), json.dumps(authorization))
+
     def due_reservation_ids(self, *, limit: int = 100) -> list[str]:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")

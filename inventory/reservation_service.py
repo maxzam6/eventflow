@@ -11,6 +11,7 @@ from orders.release_intents import expire_orders
 from waiting_room.services import InvalidCredential, WaitingRoom
 
 from .coordination import inventory_operation, inventory_transaction
+from .m2 import consumption_pending, new_request_cohort, require_mutable_hold, runtime_gate
 from .models import ADMISSION_SESSION_UNIQUE, InventoryRequest, Reservation, ReservationExpiryIntent, TicketType
 from .relation_checks import EPOCH, epoch_ms
 from .services import MAX_QUANTITY, Inventory, InventoryUnavailable
@@ -51,12 +52,15 @@ def submit_purchase_request(request_id, *, event_slug, user_id, ticket_type_id, 
 
     try:
         with inventory_operation(using=using), transaction.atomic(using=using, durable=True):
-            recorded, _ = requests.select_for_update().get_or_create(
-                pk=request_id, defaults={
-                    **fingerprint, "ttl_ms": ttl_ms, "admission_session_id": claim.session_id,
-                    "admission_expires_at": EPOCH + timedelta(milliseconds=claim.expires_at),
-                },
-            )
+            recorded = requests.select_for_update().filter(pk=request_id).first()
+            if recorded is None:
+                recorded, _ = requests.select_for_update().get_or_create(
+                    pk=request_id, defaults={
+                        **fingerprint, "ttl_ms": ttl_ms, "admission_session_id": claim.session_id,
+                        "admission_expires_at": EPOCH + timedelta(milliseconds=claim.expires_at),
+                        **new_request_cohort(using),
+                    },
+                )
             if not _same_request(recorded, fingerprint):
                 return {"status": "IDEMPOTENCY_CONFLICT"}
             if recorded.admission_session_id is None:
@@ -87,6 +91,8 @@ def _coordinate_pending_request(recorded, *, using="default"):
         recorded = requests.get(pk=recorded.pk)
         if recorded.status != InventoryRequest.Status.PENDING:
             return recorded.result
+        if recorded.payment_protocol is not None:
+            runtime_gate(using, recorded.writer_generation, check_redis=True)
         result = Inventory(recorded.ticket_type_id).reserve(
             recorded.pk, user_id=recorded.user_id, quantity=recorded.quantity, ttl_ms=recorded.ttl_ms,
         )
@@ -102,7 +108,7 @@ def _coordinate_pending_request(recorded, *, using="default"):
             if result["status"] == InventoryRequest.Status.HELD:
                 Reservation.objects.using(using).create(
                     id=UUID(result["reservation_id"]), request=recorded, ticket_type_id=recorded.ticket_type_id,
-                    user_id=recorded.user_id, quantity=recorded.quantity,
+                    user_id=recorded.user_id, quantity=recorded.quantity, payment_protocol=recorded.payment_protocol,
                     expires_at=EPOCH + timedelta(milliseconds=result["expires_at_ms"]),
                 )
             recorded.status = result["status"]
@@ -121,6 +127,9 @@ def release_reservation(reservation_id, *, using="default"):
             expire_orders([reservation.pk], using)
         if reservation.status != Reservation.Status.HELD:
             return reservation.status
+        if reservation.payment_protocol and consumption_pending(reservation.pk, using):
+            return "CONSUME_RECOVERY_REQUIRED"
+        require_mutable_hold(reservation, using)
         if _expiry_dispatching(reservation.pk, using):
             return EXPIRY_RECOVERY_REQUIRED
         if _release_dispatching(reservation.pk, using):
@@ -129,6 +138,8 @@ def release_reservation(reservation_id, *, using="default"):
         result = Inventory(reservation.ticket_type_id).release(reservation.pk)
         status = result["status"]
         # Tagged results must commit with the intent that owns the terminal transition.
+        if status == Reservation.Status.CONSUMED and reservation.payment_protocol:
+            return "CONSUME_RECOVERY_REQUIRED"
         if result.get("operation_id"):
             return status
         if status in (Reservation.Status.RELEASED, Reservation.Status.EXPIRED, Reservation.Status.CONSUMED):
@@ -162,6 +173,9 @@ def expire_reservation(reservation_id, *, using="default"):
                 expire_orders([reservation.pk], using)
             if reservation.status != Reservation.Status.HELD:
                 return reservation.status
+            if reservation.payment_protocol and consumption_pending(reservation.pk, using):
+                return "CONSUME_RECOVERY_REQUIRED"
+            require_mutable_hold(reservation, using)
             if _release_dispatching(reservation.pk, using):
                 return "NOT_DUE"
             if intents.filter(reservation=reservation).exists():
@@ -186,6 +200,9 @@ def expire_reservation(reservation_id, *, using="default"):
             reservation = reservations.select_for_update().get(pk=reservation_id)
             if reservation.status != Reservation.Status.HELD:
                 return EXPIRY_RECOVERY_REQUIRED
+            if reservation.payment_protocol and consumption_pending(reservation.pk, using):
+                return "CONSUME_RECOVERY_REQUIRED"
+            require_mutable_hold(reservation, using)
             result = inventory.expire(
                 reservation.pk, operation_id=intent.pk, quantity=reservation.quantity, expires_at_ms=deadline,
             )

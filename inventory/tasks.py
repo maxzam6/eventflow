@@ -6,6 +6,8 @@ from django.db.models import Count, Exists, Min, OuterRef
 from django.utils import timezone
 from kombu.exceptions import OperationalError
 
+from payments.models import PaymentSuccessIntent
+
 from .coordination import InventoryPaused, inventory_transaction
 from .models import (
     InventoryInitialization,
@@ -129,6 +131,9 @@ def expire_due_reservations(using="default"):
     candidates = list(
         Reservation.objects.using(using).filter(
             ~Exists(dispatching.filter(reservation_id=OuterRef("pk"))),
+            ~Exists(PaymentSuccessIntent.objects.using(using).filter(
+                reservation_id=OuterRef("pk"), status=PaymentSuccessIntent.Status.DISPATCHING,
+            )),
             status=Reservation.Status.HELD,
             expires_at__lte=now,
         )

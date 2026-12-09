@@ -24,7 +24,11 @@ if not prefix or reservations ~= root .. ':reservations' or expiry ~= root .. ':
     or requests ~= prefix .. ':requests' or maintenance ~= prefix .. ':maintenance' then
     return redis.error_reply('ERR Inventory keys disagree with stock namespace')
 end
-if redis.call('EXISTS', maintenance) == 1 then
+if operation == 'repair_consume_guard' then
+    if redis.call('GET', maintenance) ~= 'm2-guard:' .. (ARGV[3] or '') then
+        return reply('MAINTENANCE')
+    end
+elseif redis.call('EXISTS', maintenance) == 1 then
     return reply('MAINTENANCE')
 end
 
@@ -93,12 +97,25 @@ if operation == 'reserve' then
 end
 
 if operation == 'due' then
-    return reply('READY', {
-        reservation_ids = redis.call('ZRANGEBYSCORE', expiry, '-inf', redis_ms(), 'LIMIT', 0, ARGV[2]),
-    })
+    local due, offset, cutoff, limit = {}, 0, redis_ms(), tonumber(ARGV[2])
+    while #due < limit do
+        local batch = redis.call('ZRANGEBYSCORE', expiry, '-inf', cutoff, 'LIMIT', offset, limit)
+        for _, id in ipairs(batch) do
+            local raw = redis.call('HGET', reservations, id)
+            local held = raw and cjson.decode(raw)
+            if not held or not held.consume_guard_operation_id then
+                table.insert(due, id)
+                if #due == limit then break end
+            end
+        end
+        if #batch < limit then break end
+        offset = offset + #batch
+    end
+    return reply('READY', {reservation_ids = due})
 end
 
-if operation ~= 'release' and operation ~= 'expire' and operation ~= 'inspect_hold' then
+if operation ~= 'release' and operation ~= 'expire' and operation ~= 'inspect_hold'
+    and operation ~= 'consume' and operation ~= 'clear_consume_guard' and operation ~= 'repair_consume_guard' then
     return redis.error_reply('ERR Unknown inventory operation')
 end
 
@@ -118,6 +135,102 @@ if operation == 'inspect_hold' then
 end
 local operation_id = ARGV[3]
 local uuid_pattern = '^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$'
+if operation == 'consume' or operation == 'clear_consume_guard' or operation == 'repair_consume_guard' then
+    local valid, original = pcall(cjson.decode, ARGV[4] or '')
+    if not operation_id or not string.match(operation_id, uuid_pattern) or not valid or type(original) ~= 'table'
+        or original.reservation_id ~= reservation_id or type(original.request_id) ~= 'string'
+        or type(original.quantity) ~= 'number' or original.quantity < 1
+        or type(original.expires_at_ms) ~= 'number' or type(original.redis_sample_ms) ~= 'number'
+        or original.namespace ~= prefix
+        or reservation.reservation_id ~= reservation_id or reservation.quantity ~= original.quantity
+        or reservation.expires_at_ms ~= original.expires_at_ms then
+        return reply('CONSUME_QUARANTINED')
+    end
+    local guard = reservation.consume_guard_operation_id
+    if guard and guard ~= operation_id then
+        return reply('CONSUME_QUARANTINED')
+    end
+    local expiry_score = redis.call('ZSCORE', expiry, reservation_id)
+    local request_raw = redis.call('HGET', requests, original.request_id)
+    local decoded, request = pcall(cjson.decode, request_raw or '')
+    if not decoded or type(request) ~= 'table' or type(request.result) ~= 'string' then
+        return reply('CONSUME_QUARANTINED')
+    end
+    local request_valid, original_hold = pcall(cjson.decode, request.result)
+    if not request_valid or type(original_hold) ~= 'table' or original_hold.status ~= 'HELD'
+        or original_hold.reservation_id ~= reservation_id or original_hold.quantity ~= original.quantity
+        or original_hold.expires_at_ms ~= original.expires_at_ms then
+        return reply('CONSUME_QUARANTINED')
+    end
+    if reservation.status == 'CONSUMED' then
+        local receipt = reservation.consume_receipt
+        if type(receipt) ~= 'table' or type(receipt.authorization) ~= 'table'
+            or receipt.status ~= 'CONSUMED' or receipt.operation_type ~= 'CONSUME'
+            or receipt.source ~= 'REDIS_EXECUTION' or receipt.reservation_id ~= reservation_id
+            or receipt.operation_id ~= operation_id or reservation.operation_id ~= operation_id
+            or reservation.operation_type ~= 'CONSUME' or expiry_score
+            or type(receipt.executed_at_ms) ~= 'number' or receipt.executed_at_ms < original.redis_sample_ms then
+            return reply('CONSUME_QUARANTINED')
+        end
+        for key, value in pairs(original) do
+            if receipt.authorization[key] ~= value then return reply('CONSUME_QUARANTINED') end
+        end
+        for key, _ in pairs(receipt.authorization) do
+            if original[key] == nil then return reply('CONSUME_QUARANTINED') end
+        end
+        if operation == 'clear_consume_guard' then
+            if guard then
+                reservation.consume_guard_operation_id = nil
+                redis.call('HSET', reservations, reservation_id, cjson.encode(reservation))
+            end
+            return reply('CONSUME_GUARD_CLEARED', {operation_id = operation_id})
+        elseif guard then
+            return cjson.encode(receipt)
+        end
+        return reply('CONSUME_QUARANTINED')
+    end
+    if operation == 'clear_consume_guard' or reservation.status ~= 'HELD' or reservation.operation_id or reservation.operation_type
+        or reservation.consume_receipt or tonumber(expiry_score) ~= original.expires_at_ms then
+        return reply('CONSUME_QUARANTINED')
+    end
+    if operation == 'repair_consume_guard' then
+        if not guard then
+            reservation.consume_guard_operation_id = operation_id
+            redis.call('HSET', reservations, reservation_id, cjson.encode(reservation))
+        end
+        return reply('CONSUME_GUARD_REPAIRED', {operation_id = operation_id})
+    end
+    if not guard and ARGV[5] ~= 'first' then
+        return reply('CONSUME_GUARD_MISSING')
+    end
+    local executed_at = redis_ms()
+    if executed_at < original.redis_sample_ms then
+        return reply('CONSUME_QUARANTINED')
+    end
+    local receipt = {
+        status = 'CONSUMED', operation_type = 'CONSUME', source = 'REDIS_EXECUTION',
+        reservation_id = reservation_id, operation_id = operation_id, authorization = original,
+        executed_at_ms = executed_at,
+    }
+    reservation.consume_guard_operation_id = operation_id
+    local guarded = cjson.encode(reservation)
+    reservation.operation_id = operation_id
+    reservation.operation_type = 'CONSUME'
+    reservation.status = 'CONSUMED'
+    reservation.consume_receipt = receipt
+    local terminal = cjson.encode(reservation)
+    local response = cjson.encode(receipt)
+    if not guard then
+        redis.call('HSET', reservations, reservation_id, guarded)
+    end
+    redis.call('HSET', reservations, reservation_id, terminal)
+    redis.call('ZREM', expiry, reservation_id)
+    return response
+end
+if reservation.consume_guard_operation_id then
+    return reply('CONSUME_QUARANTINED')
+end
+
 if operation == 'expire' and (not operation_id or not string.match(operation_id, uuid_pattern)) then
     return reply('EXPIRY_OPERATION_REQUIRED')
 end

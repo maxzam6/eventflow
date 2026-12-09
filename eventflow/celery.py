@@ -29,12 +29,32 @@ def _check_payment_queue():
         connection.close()
 
 
+PAYMENT_FULFILLMENT_QUEUE = "payment_fulfillment"
+
+
+def _check_fulfillment_queue():
+    from django.db import connection
+
+    from inventory.m2 import runtime_gate
+    from inventory.services import InventoryUnavailable
+
+    try:
+        runtime_gate("default", role="verify", check_redis=True)
+    except InventoryUnavailable as error:
+        raise RuntimeError(str(error)) from error
+    finally:
+        connection.close()
+
+
 class PaymentWorkerDatabaseCheck(bootsteps.Step):
     def __init__(self, worker, **kwargs):
         from payments.dispatcher import PAYMENT_EXECUTION_QUEUE
 
-        if PAYMENT_EXECUTION_QUEUE in worker.app.amqp.queues.consume_from:
+        subscribed = worker.app.amqp.queues.consume_from
+        if PAYMENT_EXECUTION_QUEUE in subscribed:
             _check_payment_queue()
+        if PAYMENT_FULFILLMENT_QUEUE in subscribed:
+            _check_fulfillment_queue()
         super().__init__(worker, **kwargs)
 
 
@@ -42,9 +62,10 @@ class PaymentQueueConsumer(Consumer):
     def add_task_queue(self, queue, *args, **kwargs):
         from payments.dispatcher import PAYMENT_EXECUTION_QUEUE
 
-        if queue == PAYMENT_EXECUTION_QUEUE:
+        validators = {PAYMENT_EXECUTION_QUEUE: _check_payment_queue, PAYMENT_FULFILLMENT_QUEUE: _check_fulfillment_queue}
+        if queue in validators:
             try:
-                _check_payment_queue()
+                validators[queue]()
             except RuntimeError as error:
                 logger.warning("Payment queue subscription refused: %s", error)
                 return
